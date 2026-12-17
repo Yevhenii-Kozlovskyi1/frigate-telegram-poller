@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
     environment:
       # Use Frigate's Compose service name and internal port.
-      FRIGATE_URL: http://frigate:5000
+      FRIGATE_URL: ${FRIGATE_URL:-http://frigate:5000}
       TELEGRAM_TOKEN: ${TELEGRAM_TOKEN}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
       POLL_INTERVAL: ${POLL_INTERVAL:-10}
@@ -18,9 +18,9 @@ services:
     volumes:
       - ./data:/data
     # Join the same existing Compose network as Frigate.
-    networks:
-      - frigate_default
+    # networks:
+    #   - frigate_default
 
-networks:
-  frigate_default:
-    external: true
+# networks:
+#   frigate_default:
+#     external: true
