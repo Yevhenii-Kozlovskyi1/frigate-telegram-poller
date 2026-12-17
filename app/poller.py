@@ -382,7 +382,7 @@ def main() -> int:
     poll_interval = env_float("POLL_INTERVAL", 10.0)
     overlap_seconds = env_float("OVERLAP_SECONDS", 30.0)
     initial_lookback_seconds = env_float("INITIAL_LOOKBACK_SECONDS", 300.0)
-    allowed_labels = env_csv_set("ALLOWED_LABELS", "person,car")
+    allowed_labels = env_csv_set("ALLOWED_LABELS", "")
     allowed_cameras = env_csv_set("ALLOWED_CAMERAS", "")
     state_path = Path(env_str("STATE_FILE", "/data/poller_state.json"))
 
