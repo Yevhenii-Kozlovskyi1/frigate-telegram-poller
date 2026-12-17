@@ -1,0 +1,26 @@
+services:
+  frigate-telegram-poller:
+    build: .
+    container_name: frigate-telegram-poller
+    restart: unless-stopped
+    environment:
+      # Use Frigate's Compose service name and internal port.
+      FRIGATE_URL: http://frigate:5000
+      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
+      POLL_INTERVAL: ${POLL_INTERVAL:-10}
+      OVERLAP_SECONDS: ${OVERLAP_SECONDS:-30}
+      INITIAL_LOOKBACK_SECONDS: ${INITIAL_LOOKBACK_SECONDS:-300}
+      ALLOWED_LABELS: ${ALLOWED_LABELS:-person,car}
+      # Empty means all cameras; otherwise comma-separated camera IDs.
+      ALLOWED_CAMERAS: ${ALLOWED_CAMERAS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./data:/data
+    # Join the same existing Compose network as Frigate.
+    networks:
+      - frigate_default
+
+networks:
+  frigate_default:
+    external: true
