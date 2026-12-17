@@ -175,6 +175,7 @@ def poll_once(state):
     checkpoint = float(state["checkpoint"])
     # Overlap is intentional; queue deduplication avoids duplicate pending IDs.
     events = fetch_events(max(0, checkpoint - OVERLAP_SECONDS), now)
+    logging.debug("Raw polled events: %s", json.dumps(events))
     queued = enqueue_events(events, state)
 
     # Advance checkpoint only after fetched events are represented in durable
