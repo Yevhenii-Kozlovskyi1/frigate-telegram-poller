@@ -54,19 +54,30 @@ func run() error {
 
 	source := frigate.NewClient(cfg.Frigate.URL, frigateHTTP, log)
 	notifier := telegram.New(cfg.Telegram.APIURL, cfg.Telegram.Token, cfg.Telegram.ChatID, telegramHTTP)
-	store := storage.NewFileStore(cfg.StateFile)
+	store, err := storage.OpenSQLite(ctx, cfg.DB.Path)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
 
 	// Application
 	poller := service.NewPoller(
 		source,
 		notifier,
-		store,
+		store, // CheckpointStore
+		store, // ProcessedLog
 		service.NewAttributeFilter(cfg.Filter.Labels, cfg.Filter.Cameras),
+		service.NewThrottle(store, service.ThrottleOptions{
+			MinGap:   cfg.Throttle.MinGap,
+			By:       cfg.Throttle.By,
+			PerLabel: cfg.Throttle.PerLabel,
+		}),
 		service.Options{
 			PollInterval:    cfg.Poller.Interval,
 			Overlap:         cfg.Poller.Overlap,
 			InitialLookback: cfg.Poller.InitialLookback,
 			MaxRetryAge:     cfg.Poller.MaxRetryAge,
+			Retention:       cfg.DB.Retention,
 		},
 		log,
 	)
@@ -78,7 +89,10 @@ func run() error {
 		"overlap", cfg.Poller.Overlap,
 		"allowed_labels", cfg.Filter.Labels,
 		"allowed_cameras", cfg.Filter.Cameras,
-		"state_file", cfg.StateFile,
+		"db_path", cfg.DB.Path,
+		"throttle_gap", cfg.Throttle.MinGap,
+		"throttle_by", cfg.Throttle.By,
+		"throttle_per_label", cfg.Throttle.PerLabel,
 		"verify_tls", cfg.Frigate.VerifyTLS,
 	)
 	return poller.Run(ctx)

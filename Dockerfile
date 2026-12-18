@@ -4,12 +4,14 @@
 FROM golang:1.23-alpine AS build
 WORKDIR /src
 
-COPY go.mod ./
-RUN go mod download
-
 COPY . .
 ARG VERSION=dev
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
+# `go mod tidy` resolves/records dependency checksums when go.sum is absent.
+# Commit the go.sum it produces (run `go mod tidy` locally) for reproducible builds.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go mod tidy \
+ && CGO_ENABLED=0 GOOS=linux go build -trimpath \
       -ldflags="-s -w -X main.version=${VERSION}" \
       -o /out/poller ./cmd/poller \
  && mkdir -p /out/data
@@ -21,7 +23,7 @@ COPY --from=build /out/poller /poller
 # Pre-create /data owned by the nonroot user so a named volume is writable.
 COPY --from=build --chown=65532:65532 /out/data /data
 
-ENV STATE_FILE=/data/poller_state.json
+ENV DB_PATH=/data/poller.db
 VOLUME ["/data"]
 USER 65532:65532
 ENTRYPOINT ["/poller"]

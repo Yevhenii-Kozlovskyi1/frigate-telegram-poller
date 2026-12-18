@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"frigate-telegram-poller/internal/domain"
 )
 
 type Config struct {
@@ -32,7 +34,15 @@ type Config struct {
 		Labels  []string // empty = allow all
 		Cameras []string // empty = allow all
 	}
-	StateFile   string
+	DB struct {
+		Path      string
+		Retention time.Duration // 0 = keep history forever
+	}
+	Throttle struct {
+		MinGap   time.Duration // 0 = disabled
+		By       []domain.Dimension
+		PerLabel map[string]time.Duration
+	}
 	HTTPTimeout time.Duration
 	Log         struct {
 		Level  slog.Level
@@ -63,10 +73,15 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 	c.Poller.InitialLookback = r.seconds("INITIAL_LOOKBACK_SECONDS", 300*time.Second)
 	c.Poller.MaxRetryAge = r.seconds("MAX_RETRY_SECONDS", 600*time.Second)
 
-	c.Filter.Labels = r.csv("ALLOWED_LABELS", "")
+	c.Filter.Labels = r.csv("ALLOWED_LABELS", "person,car")
 	c.Filter.Cameras = r.csv("ALLOWED_CAMERAS", "")
 
-	c.StateFile = r.str("STATE_FILE", "/data/poller_state.json")
+	c.DB.Path = r.str("DB_PATH", "/data/poller.db")
+	c.DB.Retention = r.hours("DB_RETENTION_HOURS", 720*time.Hour)
+
+	c.Throttle.MinGap = r.seconds("THROTTLE_SECONDS", 0)
+	c.Throttle.By = r.dimensions("THROTTLE_BY", "label,sub_label")
+	c.Throttle.PerLabel = r.labelSeconds("THROTTLE_PER_LABEL")
 	c.HTTPTimeout = r.seconds("HTTP_TIMEOUT_SECONDS", 15*time.Second)
 
 	levelStr := r.str("LOG_LEVEL", "INFO")
@@ -105,8 +120,26 @@ func (c Config) validate(r *reader) {
 	if c.HTTPTimeout <= 0 {
 		add("HTTP_TIMEOUT_SECONDS must be > 0")
 	}
-	if c.StateFile == "" {
-		add("STATE_FILE must not be empty")
+	if c.DB.Path == "" {
+		add("DB_PATH must not be empty")
+	}
+	if c.DB.Retention < 0 {
+		add("DB_RETENTION_HOURS must be >= 0")
+	}
+	if c.Throttle.MinGap < 0 {
+		add("THROTTLE_SECONDS must be >= 0")
+	}
+	if (c.Throttle.MinGap > 0 || len(c.Throttle.PerLabel) > 0) && len(c.Throttle.By) == 0 {
+		add("THROTTLE_BY must list at least one of label, sub_label, camera when throttling is enabled")
+	}
+	maxGap := c.Throttle.MinGap
+	for _, g := range c.Throttle.PerLabel {
+		if g > maxGap {
+			maxGap = g
+		}
+	}
+	if c.DB.Retention > 0 && maxGap > c.DB.Retention {
+		add("DB_RETENTION_HOURS must be longer than the largest throttle gap")
 	}
 	if c.Log.Format != "text" && c.Log.Format != "json" {
 		add("LOG_FORMAT %q must be \"text\" or \"json\"", c.Log.Format)
@@ -152,6 +185,53 @@ func (r *reader) seconds(name string, def time.Duration) time.Duration {
 		return def
 	}
 	return time.Duration(f * float64(time.Second))
+}
+
+func (r *reader) hours(name string, def time.Duration) time.Duration {
+	raw := r.str(name, "")
+	if raw == "" {
+		return def
+	}
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		r.errs = append(r.errs, fmt.Errorf("%s=%q is not a number of hours", name, raw))
+		return def
+	}
+	return time.Duration(f * float64(time.Hour))
+}
+
+// dimensions parses a comma-separated list such as "label,sub_label".
+func (r *reader) dimensions(name, def string) []domain.Dimension {
+	var out []domain.Dimension
+	seen := map[domain.Dimension]bool{}
+	for _, item := range r.csv(name, def) {
+		d, err := domain.ParseDimension(item)
+		if err != nil {
+			r.errs = append(r.errs, fmt.Errorf("%s: %w", name, err))
+			continue
+		}
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// labelSeconds parses "person:60,car:300" into per-label durations.
+func (r *reader) labelSeconds(name string) map[string]time.Duration {
+	out := map[string]time.Duration{}
+	for _, item := range r.csv(name, "") {
+		label, secs, ok := strings.Cut(item, ":")
+		label, secs = strings.TrimSpace(label), strings.TrimSpace(secs)
+		f, err := strconv.ParseFloat(secs, 64)
+		if !ok || label == "" || err != nil || f < 0 {
+			r.errs = append(r.errs, fmt.Errorf("%s: %q must look like label:seconds", name, item))
+			continue
+		}
+		out[label] = time.Duration(f * float64(time.Second))
+	}
+	return out
 }
 
 // csv treats a variable that is set-but-empty as "empty list" (allow all),

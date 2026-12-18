@@ -17,19 +17,35 @@ services:
       OVERLAP_SECONDS: ${OVERLAP_SECONDS:-30}
       INITIAL_LOOKBACK_SECONDS: ${INITIAL_LOOKBACK_SECONDS:-300}
       MAX_RETRY_SECONDS: ${MAX_RETRY_SECONDS:-600}
-      ALLOWED_LABELS: ${ALLOWED_LABELS:-person}
+      ALLOWED_LABELS: ${ALLOWED_LABELS:-person,car}
       # Empty means all cameras; otherwise comma-separated camera IDs.
       ALLOWED_CAMERAS: ${ALLOWED_CAMERAS:-}
+      # Throttling: skip an event if a notification with the same key was sent
+      # less than THROTTLE_SECONDS ago. 0 = disabled.
+      THROTTLE_SECONDS: ${THROTTLE_SECONDS:-0}
+      # Key = any of: label, sub_label, camera
+      THROTTLE_BY: ${THROTTLE_BY:-label,sub_label}
+      # Optional per-label override, e.g. person:60,car:300 (0 = never throttle)
+      THROTTLE_PER_LABEL: ${THROTTLE_PER_LABEL:-}
+      DB_RETENTION_HOURS: ${DB_RETENTION_HOURS:-720}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_FORMAT: ${LOG_FORMAT:-text}
+      DB_PATH: ${DB_PATH:-/data/poller.db}
     volumes:
       # Named volume keeps correct permissions for the non-root user.
       # For a bind mount (./data:/data) run `chown 65532:65532 ./data` first.
-      - ./data:/data
+      - poller-data:/data
     read_only: true
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    # Join the same existing Compose network as Frigate.
+    # networks:
+    #   - frigate_default
 
 volumes:
   poller-data:
+
+# networks:
+#   frigate_default:
+#     external: true

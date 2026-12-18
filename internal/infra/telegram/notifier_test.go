@@ -17,7 +17,7 @@ func sampleEvent() domain.Event {
 	return domain.Event{
 		ID: "abc", Camera: "front", Label: "person", SubLabel: "bob", Score: &score,
 		HasClip: true, HasSnapshot: false,
-		StartTime: time.Unix(1_700_000_000, 0), EndTime: time.Unix(1_700_000_010, 0),
+		StartTime: time.Unix(1_700_000_000, 220_000_000), EndTime: time.Unix(1_700_000_010, 0),
 	}
 }
 
@@ -25,7 +25,7 @@ func TestFormatMessage(t *testing.T) {
 	msg := FormatMessage(sampleEvent())
 	for _, want := range []string{
 		"Frigate Event: person (bob)", "Camera: front", "Event ID: abc",
-		"Score: 0.88", "Clip: true | Snapshot: false", "Window: 2023-11-14 22:13:20 UTC -> 2023-11-14 22:13:30 UTC",
+		"Score: 0.88", "Clip: true | Snapshot: false", "Window: 2023-11-14T22:13:20.220Z -> 2023-11-14T22:13:30.000Z",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message missing %q:\n%s", want, msg)

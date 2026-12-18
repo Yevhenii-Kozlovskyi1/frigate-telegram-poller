@@ -8,6 +8,9 @@ import (
 	"frigate-telegram-poller/internal/domain"
 )
 
+// timeLayout renders e.g. 2026-12-18T05:46:17.220Z (UTC, millisecond precision).
+const timeLayout = "2006-01-02T15:04:05.000Z07:00"
+
 // FormatMessage renders an event as the plain-text Telegram message.
 func FormatMessage(ev domain.Event) string {
 	id := orUnknown(ev.ID)
@@ -45,5 +48,5 @@ func fmtTime(t time.Time) string {
 	if t.IsZero() {
 		return "n/a"
 	}
-	return t.UTC().Format("2006-01-02 15:04:05 MST")
+	return t.UTC().Format(timeLayout)
 }

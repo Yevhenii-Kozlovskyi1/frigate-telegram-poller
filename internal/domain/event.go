@@ -4,6 +4,7 @@
 package domain
 
 import (
+	"fmt"
 	"math"
 	"time"
 )
@@ -20,6 +21,36 @@ type Event struct {
 	HasSnapshot   bool
 	StartTime     time.Time // zero if unknown
 	EndTime       time.Time // zero if unknown / still in progress
+}
+
+// Dimension is an event attribute that throttling can be keyed on.
+type Dimension string
+
+const (
+	DimLabel    Dimension = "label"
+	DimSubLabel Dimension = "sub_label"
+	DimCamera   Dimension = "camera"
+)
+
+func ParseDimension(s string) (Dimension, error) {
+	switch d := Dimension(s); d {
+	case DimLabel, DimSubLabel, DimCamera:
+		return d, nil
+	}
+	return "", fmt.Errorf("unknown dimension %q (want label, sub_label or camera)", s)
+}
+
+// Value returns the event's value for the given dimension.
+func (e Event) Value(d Dimension) string {
+	switch d {
+	case DimLabel:
+		return e.Label
+	case DimSubLabel:
+		return e.SubLabel
+	case DimCamera:
+		return e.Camera
+	}
+	return ""
 }
 
 // TimeFromEpoch converts fractional unix seconds (Frigate's format) to time.Time.
