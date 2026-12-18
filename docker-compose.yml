@@ -1,26 +1,35 @@
 services:
   frigate-telegram-poller:
-    build: .
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    image: frigate-telegram-poller:latest
     container_name: frigate-telegram-poller
     restart: unless-stopped
     environment:
       # Use Frigate's Compose service name and internal port.
       FRIGATE_URL: ${FRIGATE_URL:-http://frigate:5000}
-      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN}
-      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
+      FRIGATE_VERIFY_TLS: ${FRIGATE_VERIFY_TLS:-true}
+      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:?set TELEGRAM_TOKEN in .env}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?set TELEGRAM_CHAT_ID in .env}
       POLL_INTERVAL: ${POLL_INTERVAL:-10}
       OVERLAP_SECONDS: ${OVERLAP_SECONDS:-30}
       INITIAL_LOOKBACK_SECONDS: ${INITIAL_LOOKBACK_SECONDS:-300}
-      ALLOWED_LABELS: ${ALLOWED_LABELS:-person,car}
+      MAX_RETRY_SECONDS: ${MAX_RETRY_SECONDS:-600}
+      ALLOWED_LABELS: ${ALLOWED_LABELS:-person}
       # Empty means all cameras; otherwise comma-separated camera IDs.
       ALLOWED_CAMERAS: ${ALLOWED_CAMERAS:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
     volumes:
+      # Named volume keeps correct permissions for the non-root user.
+      # For a bind mount (./data:/data) run `chown 65532:65532 ./data` first.
       - ./data:/data
-    # Join the same existing Compose network as Frigate.
-    # networks:
-    #   - frigate_default
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
 
-# networks:
-#   frigate_default:
-#     external: true
+volumes:
+  poller-data:
