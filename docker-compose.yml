@@ -11,31 +11,55 @@ services:
       # Use Frigate's Compose service name and internal port.
       FRIGATE_URL: ${FRIGATE_URL:-http://frigate:5000}
       FRIGATE_VERIFY_TLS: ${FRIGATE_VERIFY_TLS:-true}
-      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:?set TELEGRAM_TOKEN in .env}
-      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?set TELEGRAM_CHAT_ID in .env}
+      # Event subscriptions to enable (comma-separated). Empty = none: events are
+      # only stored. Supported: telegram
+      SUBSCRIPTIONS: ${SUBSCRIPTIONS:-}
+      # Needed only when the telegram subscription or the digest is enabled.
+      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       POLL_INTERVAL: ${POLL_INTERVAL:-10}
       OVERLAP_SECONDS: ${OVERLAP_SECONDS:-30}
       INITIAL_LOOKBACK_SECONDS: ${INITIAL_LOOKBACK_SECONDS:-300}
       MAX_RETRY_SECONDS: ${MAX_RETRY_SECONDS:-600}
+      # Longest event you expect (seconds). Keeps the query window from growing
+      # forever on quiet cameras; must not be shorter than your longest event.
+      MAX_EVENT_SECONDS: ${MAX_EVENT_SECONDS:-600}
       ALLOWED_LABELS: ${ALLOWED_LABELS:-person,car}
       # Empty means all cameras; otherwise comma-separated camera IDs.
       ALLOWED_CAMERAS: ${ALLOWED_CAMERAS:-}
-      # Throttling: skip an event if a notification with the same key was sent
-      # less than THROTTLE_SECONDS ago. 0 = disabled.
+      # Throttling (applies to the telegram subscription): skip an event if a
+      # notification with the same key was sent less than THROTTLE_SECONDS ago.
+      # 0 = disabled.
       THROTTLE_SECONDS: ${THROTTLE_SECONDS:-0}
       # Key = any of: label, sub_label, camera
       THROTTLE_BY: ${THROTTLE_BY:-label,sub_label}
       # Optional per-label override, e.g. person:60,car:300 (0 = never throttle)
       THROTTLE_PER_LABEL: ${THROTTLE_PER_LABEL:-}
+      # Digest job: publishes a table of the events stored during the last period
+      # (label, sub label, score, window, clip URL). Disabled by default.
+      DIGEST_ENABLED: ${DIGEST_ENABLED:-false}
+      DIGEST_INTERVAL_SECONDS: ${DIGEST_INTERVAL_SECONDS:-3600}
+      # Scheme + host used to build clip links: <base>/api/events/<id>/clip.mp4
+      # Defaults to FRIGATE_URL, which is usually an internal address.
+      DIGEST_CLIP_BASE_URL: ${DIGEST_CLIP_BASE_URL:-}
+      DIGEST_SKIP_EMPTY: ${DIGEST_SKIP_EMPTY:-true}
+      # SQLite database (checkpoint, events, per-subscription deliveries, job state).
+      # Keep this path inside the mounted volume (/data) so it survives restarts.
+      DB_PATH: ${DB_PATH:-/data/poller.db}
+      # How long events are kept (hours). Must exceed the largest throttle gap and the digest interval.
       DB_RETENTION_HOURS: ${DB_RETENTION_HOURS:-720}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_FORMAT: ${LOG_FORMAT:-text}
-      DB_PATH: ${DB_PATH:-/data/poller.db}
     volumes:
       # Named volume keeps correct permissions for the non-root user.
       # For a bind mount (./data:/data) run `chown 65532:65532 ./data` first.
       - poller-data:/data
+    # Must match the owner of the /data volume. Default = the image's nonroot user.
+    # With a bind mount, set PUID/PGID in .env to the host user that owns ./data.
+    user: "${PUID:-65532}:${PGID:-65532}"
     read_only: true
+    tmpfs:
+      - /tmp   # SQLite temp files; the root filesystem is read-only
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true

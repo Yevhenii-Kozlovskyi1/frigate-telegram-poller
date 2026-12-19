@@ -15,7 +15,7 @@ type EventSource interface {
 	ListEvents(ctx context.Context, after, before time.Time) ([]Event, error)
 }
 
-// Notifier delivers an event to a downstream system (e.g. Telegram).
+// Notifier delivers a single event to a downstream system (e.g. Telegram).
 // A nil error means the event was delivered.
 type Notifier interface {
 	Notify(ctx context.Context, ev Event) error
@@ -26,12 +26,22 @@ type Filter interface {
 	Allow(ev Event) (ok bool, reason string)
 }
 
-// Gate is a stateful eligibility rule that may consult history
-// (e.g. "do not notify about the same label more than once per minute").
-// An error means the decision could not be made; the event is retried later.
-type Gate interface {
-	Allow(ctx context.Context, ev Event, now time.Time) (ok bool, reason string, err error)
+// ---- subscriptions ----
+
+// Outcome is what a Subscription decided to do with an event.
+type Outcome struct {
+	Delivered bool   // false = deliberately skipped
+	Reason    string // why it was skipped (informational)
 }
+
+// Subscription reacts to every stored event. It decides on its own what to
+// do (notify, throttle, ignore...). A returned error means "try again later".
+type Subscription interface {
+	Name() string
+	Handle(ctx context.Context, ev Event) (Outcome, error)
+}
+
+// ---- persistence ----
 
 // CheckpointStore persists the polling position.
 type CheckpointStore interface {
@@ -40,40 +50,69 @@ type CheckpointStore interface {
 	SetCheckpoint(ctx context.Context, t time.Time) error
 }
 
-// Status is the outcome recorded for a processed event.
-type Status string
+// EventStore keeps every event the app has accepted.
+type EventStore interface {
+	Exists(ctx context.Context, id string) (bool, error)
+	// Save stores the event (ignored if it already exists); at is the time it was stored.
+	Save(ctx context.Context, ev Event, at time.Time) error
+	// ListCreatedBetween returns events stored in [from, to), oldest first.
+	ListCreatedBetween(ctx context.Context, from, to time.Time) ([]Event, error)
+	// Prune deletes events (and their deliveries) stored before the given time.
+	Prune(ctx context.Context, before time.Time) (deleted int64, err error)
+}
+
+type DeliveryStatus string
 
 const (
-	StatusSent    Status = "sent"
-	StatusSkipped Status = "skipped"
+	DeliverySent    DeliveryStatus = "sent"
+	DeliverySkipped DeliveryStatus = "skipped"
 )
 
-// ProcessedRecord is the history entry of an event the app has dealt with.
-type ProcessedRecord struct {
-	EventID  string
-	Camera   string
+// Delivery is the outcome of one subscription for one event.
+type Delivery struct {
+	EventID      string
+	Subscription string
+	Status       DeliveryStatus
+	Reason       string
+	At           time.Time
+}
+
+// DeliveryLog tracks what each subscription did with each event.
+type DeliveryLog interface {
+	IsHandled(ctx context.Context, eventID, subscription string) (bool, error)
+	RecordDelivery(ctx context.Context, d Delivery) error
+	// LastSentAt returns when the subscription last sent something for an event
+	// that matches ev on all the given dimensions.
+	LastSentAt(ctx context.Context, subscription string, ev Event, dims []Dimension) (at time.Time, found bool, err error)
+}
+
+// JobStateStore remembers when periodic jobs last completed a run.
+type JobStateStore interface {
+	// LastRun returns ErrNotFound if the job never ran.
+	LastRun(ctx context.Context, job string) (time.Time, error)
+	SetLastRun(ctx context.Context, job string, t time.Time) error
+}
+
+// ---- digest ----
+
+// DigestRow is one line of the digest table.
+type DigestRow struct {
 	Label    string
 	SubLabel string
-	Status   Status
-	Reason   string
-	At       time.Time
+	Score    *float64
+	ClipURL  string // empty if the event has no clip
+	Start    time.Time
+	End      time.Time
 }
 
-func NewRecord(ev Event, status Status, reason string, at time.Time) ProcessedRecord {
-	return ProcessedRecord{
-		EventID: ev.ID, Camera: ev.Camera, Label: ev.Label, SubLabel: ev.SubLabel,
-		Status: status, Reason: reason, At: at,
-	}
+// Digest summarises the events stored during [From, To).
+type Digest struct {
+	From time.Time
+	To   time.Time
+	Rows []DigestRow
 }
 
-// ProcessedLog is the history of processed events. It serves both
-// de-duplication (IsProcessed) and throttling (LastSentAt).
-type ProcessedLog interface {
-	IsProcessed(ctx context.Context, eventID string) (bool, error)
-	Record(ctx context.Context, rec ProcessedRecord) error
-	// LastSentAt returns when a notification was last sent for an event that
-	// matches ev on all the given dimensions. found=false if there is none.
-	LastSentAt(ctx context.Context, ev Event, dims []Dimension) (at time.Time, found bool, err error)
-	// Prune deletes history older than the given time.
-	Prune(ctx context.Context, before time.Time) (deleted int64, err error)
+// DigestPublisher publishes a digest somewhere (e.g. Telegram).
+type DigestPublisher interface {
+	PublishDigest(ctx context.Context, d Digest) error
 }

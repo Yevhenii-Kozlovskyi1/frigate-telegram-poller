@@ -50,65 +50,109 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 	}
 }
 
-func TestProcessedLog(t *testing.T) {
+func TestEventsAndDeliveries(t *testing.T) {
 	s, ctx := openTemp(t), context.Background()
 	base := time.UnixMilli(1_700_000_000_000).UTC()
-
-	ok, err := s.IsProcessed(ctx, "e1")
-	if err != nil || ok {
-		t.Fatalf("IsProcessed before record = %v, %v", ok, err)
-	}
-
-	person := domain.Event{ID: "e1", Camera: "front", Label: "person"}
-	bob := domain.Event{ID: "e2", Camera: "front", Label: "person", SubLabel: "bob"}
-	car := domain.Event{ID: "e3", Camera: "back", Label: "car"}
-	skipped := domain.Event{ID: "e4", Camera: "front", Label: "person"}
-
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	must(s.Record(ctx, domain.NewRecord(person, domain.StatusSent, "", base)))
-	must(s.Record(ctx, domain.NewRecord(bob, domain.StatusSent, "", base.Add(10*time.Second))))
-	must(s.Record(ctx, domain.NewRecord(car, domain.StatusSent, "", base.Add(20*time.Second))))
-	must(s.Record(ctx, domain.NewRecord(skipped, domain.StatusSkipped, "throttled", base.Add(30*time.Second))))
-	must(s.Record(ctx, domain.NewRecord(person, domain.StatusSent, "", base))) // upsert, no error
 
-	for _, id := range []string{"e1", "e2", "e3", "e4"} {
-		if ok, _ := s.IsProcessed(ctx, id); !ok {
-			t.Errorf("%s should be processed", id)
-		}
+	score := 0.87
+	person := domain.Event{ID: "e1", Camera: "front", Label: "person", Score: &score, HasClip: true,
+		StartTime: base, EndTime: base.Add(5 * time.Second)}
+	bob := domain.Event{ID: "e2", Camera: "front", Label: "person", SubLabel: "bob", StartTime: base.Add(10 * time.Second)}
+	car := domain.Event{ID: "e3", Camera: "back", Label: "car", StartTime: base.Add(20 * time.Second)}
+
+	if ok, err := s.Exists(ctx, "e1"); err != nil || ok {
+		t.Fatalf("Exists before save = %v, %v", ok, err)
+	}
+	must(s.Save(ctx, person, base))
+	must(s.Save(ctx, bob, base.Add(10*time.Second)))
+	must(s.Save(ctx, car, base.Add(20*time.Second)))
+	must(s.Save(ctx, person, base.Add(99*time.Second))) // duplicate: ignored, no error
+
+	got, err := s.ListCreatedBetween(ctx, base, base.Add(15*time.Second))
+	if err != nil || len(got) != 2 {
+		t.Fatalf("list = %d events, %v; want 2", len(got), err)
+	}
+	e1 := got[0]
+	if e1.ID != "e1" || e1.Score == nil || *e1.Score != 0.87 || !e1.HasClip ||
+		!e1.StartTime.Equal(base) || !e1.EndTime.Equal(base.Add(5*time.Second)) {
+		t.Fatalf("e1 did not round-trip: %+v", e1)
+	}
+	if got[1].ID != "e2" || got[1].SubLabel != "bob" || got[1].Score != nil || !got[1].EndTime.IsZero() {
+		t.Fatalf("e2 did not round-trip: %+v", got[1])
+	}
+
+	if ok, _ := s.IsHandled(ctx, "e1", "telegram"); ok {
+		t.Fatal("e1 should not be handled yet")
+	}
+	sent := func(id, sub string, at time.Time) domain.Delivery {
+		return domain.Delivery{EventID: id, Subscription: sub, Status: domain.DeliverySent, At: at}
+	}
+	must(s.RecordDelivery(ctx, sent("e1", "telegram", base)))
+	must(s.RecordDelivery(ctx, sent("e2", "telegram", base.Add(10*time.Second))))
+	must(s.RecordDelivery(ctx, sent("e3", "other", base.Add(20*time.Second))))
+	must(s.RecordDelivery(ctx, sent("e1", "telegram", base))) // upsert
+	must(s.RecordDelivery(ctx, domain.Delivery{EventID: "e3", Subscription: "telegram",
+		Status: domain.DeliverySkipped, Reason: "throttled", At: base.Add(30 * time.Second)}))
+
+	if ok, _ := s.IsHandled(ctx, "e3", "telegram"); !ok {
+		t.Fatal("skipped deliveries count as handled")
 	}
 
 	byLabelAndSub := []domain.Dimension{domain.DimLabel, domain.DimSubLabel}
-	at, found, err := s.LastSentAt(ctx, domain.Event{Label: "person"}, byLabelAndSub)
+	at, found, err := s.LastSentAt(ctx, "telegram", domain.Event{Label: "person"}, byLabelAndSub)
 	if err != nil || !found || !at.Equal(base) {
-		t.Fatalf("person/'' => %v %v %v (skipped events must be ignored)", at, found, err)
+		t.Fatalf("telegram person/'' => %v %v %v", at, found, err)
 	}
-	at, found, _ = s.LastSentAt(ctx, domain.Event{Label: "person", SubLabel: "bob"}, byLabelAndSub)
+	at, found, _ = s.LastSentAt(ctx, "telegram", domain.Event{Label: "person", SubLabel: "bob"}, byLabelAndSub)
 	if !found || !at.Equal(base.Add(10*time.Second)) {
-		t.Fatalf("person/bob => %v %v", at, found)
+		t.Fatalf("telegram person/bob => %v %v", at, found)
 	}
-	// By label only: bob's later send counts for any person.
-	at, found, _ = s.LastSentAt(ctx, domain.Event{Label: "person"}, []domain.Dimension{domain.DimLabel})
+	at, found, _ = s.LastSentAt(ctx, "telegram", domain.Event{Label: "person"}, []domain.Dimension{domain.DimLabel})
 	if !found || !at.Equal(base.Add(10*time.Second)) {
-		t.Fatalf("label only => %v %v", at, found)
+		t.Fatalf("telegram label only => %v %v", at, found)
 	}
-	if _, found, _ = s.LastSentAt(ctx, domain.Event{Label: "dog"}, byLabelAndSub); found {
-		t.Fatal("dog should not be found")
+	if _, found, _ = s.LastSentAt(ctx, "telegram", domain.Event{Label: "car"}, byLabelAndSub); found {
+		t.Fatal("skipped delivery must not count as sent")
 	}
-	if _, found, _ = s.LastSentAt(ctx, domain.Event{Label: "car", Camera: "front"},
-		[]domain.Dimension{domain.DimLabel, domain.DimCamera}); found {
-		t.Fatal("car on front camera should not be found")
+	if _, found, _ = s.LastSentAt(ctx, "other", domain.Event{Label: "car"}, byLabelAndSub); !found {
+		t.Fatal("other subscription's delivery should be found")
 	}
 
 	n, err := s.Prune(ctx, base.Add(15*time.Second))
 	if err != nil || n != 2 {
 		t.Fatalf("pruned %d, %v; want 2", n, err)
 	}
-	if ok, _ := s.IsProcessed(ctx, "e1"); ok {
+	if ok, _ := s.Exists(ctx, "e1"); ok {
 		t.Error("e1 should have been pruned")
+	}
+	if ok, _ := s.IsHandled(ctx, "e1", "telegram"); ok {
+		t.Error("e1's deliveries should have been pruned")
+	}
+	if ok, _ := s.Exists(ctx, "e3"); !ok {
+		t.Error("e3 should have been kept")
+	}
+}
+
+func TestJobRuns(t *testing.T) {
+	s, ctx := openTemp(t), context.Background()
+	if _, err := s.LastRun(ctx, "digest"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	want := time.UnixMilli(1_700_000_000_000).UTC()
+	if err := s.SetLastRun(ctx, "digest", want); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetLastRun(ctx, "digest", want.Add(time.Hour)); err != nil { // upsert
+		t.Fatal(err)
+	}
+	got, err := s.LastRun(ctx, "digest")
+	if err != nil || !got.Equal(want.Add(time.Hour)) {
+		t.Fatalf("got %v, %v", got, err)
 	}
 }

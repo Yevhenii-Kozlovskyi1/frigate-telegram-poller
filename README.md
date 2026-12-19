@@ -1,35 +1,51 @@
 # frigate-telegram-poller (Go)
 
-Polls [Frigate](https://frigate.video) for finished events and runs automations on them
-(currently: send a Telegram message). Go port of the original Python poller, with the same
-environment variables, the same state-file format, and no third-party dependencies.
+Polls [Frigate](https://frigate.video) for finished events, stores them in SQLite, and lets
+**subscriptions** react to them (e.g. send a Telegram message). A separate **digest job**
+publishes a periodic summary table. Everything that sends something is **disabled by default**.
 
 ## Run
 
 ```bash
-cp .env.example .env      # set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID
+cp .env.example .env      # enable what you want, see below
 docker compose up -d --build
 docker compose logs -f
 ```
 
-Uncomment the `networks` blocks in `docker-compose.yml` to join Frigate's Compose network
-(or point `FRIGATE_URL` at any reachable Frigate URL).
+Run `go mod tidy` once locally (generates `go.sum`; commit it), then `make test`, `make run`.
 
-Local development: run `go mod tidy` once (generates `go.sum`; commit it), then
-`make test`, `make run`, `make build`.
-
-## Pipeline
+## Architecture
 
 ```
-Frigate -> [dedup] -> [Filter: label/camera] -> [Gate: throttle] -> Telegram -> history
-                                                     |
-                                                     +-- denied: recorded as "skipped"
+cmd/poller            composition root: config -> concrete types -> run
+internal/config       env -> validated Config
+internal/domain       Event + ports (EventSource, Subscription, Notifier, EventStore, DeliveryLog, ...)
+internal/service      Poller (store + dispatch), NotifySubscription, Throttle, DigestJob
+internal/infra/
+  frigate             EventSource adapter
+  telegram            Notifier + DigestPublisher adapter
+  storage             SQLite: checkpoint, events, deliveries, job state
+  httpx               *http.Client factory with retries
 ```
 
-## Throttling
+```
+                      +--> Subscription "telegram" (throttle -> Telegram)      [SUBSCRIPTIONS=telegram]
+Frigate -> Filter -> store events
+                      +--> (your own subscription)
 
-An event is sent only if the time since the last **sent** notification with the same key is
-at least the gap. Skipped events are recorded, so they are never sent late once the gap passes.
+store events ----------> DigestJob (every DIGEST_INTERVAL_SECONDS) -> Telegram [DIGEST_ENABLED=true]
+```
+
+The poller never sends anything itself. For every stored event it asks each enabled
+subscription to `Handle` it; the subscription returns *delivered* or *skipped* (with a reason),
+and the outcome is recorded per event and subscription, so nothing is handled twice.
+
+## Subscriptions
+
+`SUBSCRIPTIONS` is a comma-separated list; empty (the default) enables none, and events are
+still stored. Currently supported: `telegram`.
+
+Throttling belongs to the telegram subscription:
 
 | Setting | Example | Meaning |
 |---|---|---|
@@ -37,85 +53,69 @@ at least the gap. Skipped events are recorded, so they are never sent late once 
 | `THROTTLE_BY` | `label,sub_label` | key = any of `label`, `sub_label`, `camera` |
 | `THROTTLE_PER_LABEL` | `person:30,car:300` | per-label gap override (`0` = never throttle that label) |
 
-With `label,sub_label`, "person" (no sub_label) and "person / bob" are separate keys.
+Skipped events are recorded, so they are never sent late once the gap passes.
+
+**Add a subscription** (webhook, MQTT, Home Assistant...): implement `domain.Subscription`
+(`Name()` and `Handle(ctx, ev) (Outcome, error)`), add its name to `config.go`, and construct it
+in the `switch` in `main.go`.
+
+## Digest job
+
+Every `DIGEST_INTERVAL_SECONDS` (default 3600) it publishes one table with the events stored
+during that period:
+
+```
+Label  | Sub label | Score | Window                                          | Clip
+-------+-----------+-------+-------------------------------------------------+------------------------------------------
+person | bob       | 0.87  | 2026-12-18T05:46:17.220Z -> 2026-12-18T05:46:25.000Z | https://frigate.example.com/api/events/<id>/clip.mp4
+```
+
+* Clip links are `<DIGEST_CLIP_BASE_URL>/api/events/<id>/clip.mp4` (only for events with a clip).
+  Set `DIGEST_CLIP_BASE_URL` to the scheme + host people can reach; it defaults to `FRIGATE_URL`.
+* The table is sent as monospaced text, so links are copyable but not tappable in Telegram.
+* Long digests are split into several messages ("part 1/3").
+* Periods are tracked in the database: a restart neither loses nor repeats a period. The first
+  ever start begins the first period at that moment. A failed publish is retried.
+* `DIGEST_SKIP_EMPTY=true` (default) sends nothing for an empty period.
+* It only reads the event store, so it can later be moved to its own process.
 
 ## Database
 
-SQLite file at `DB_PATH` (default `/data/poller.db`, WAL mode), schema versioned via
-`PRAGMA user_version` (see `migrations` in `internal/infra/storage/sqlite.go`).
-Tables: `checkpoint` (polling position) and `processed_events` (id, camera, label, sub_label,
-status `sent|skipped`, reason, timestamp). That one table serves both de-duplication and
-throttling. Rows older than `DB_RETENTION_HOURS` are pruned hourly. Inspect it with:
-`docker compose exec` is unavailable (distroless), so copy it out:
-`docker cp frigate-telegram-poller:/data/poller.db . && sqlite3 poller.db 'select * from processed_events order by processed_at desc limit 20'`.
-
-To move to PostgreSQL/MySQL later, implement `CheckpointStore` and `ProcessedLog` in a new
-adapter and change one line in `main.go`.
-
-## Architecture
-
-```
-cmd/poller            composition root: reads config, wires concrete types, handles signals
-internal/config       env -> validated Config (reports every problem at once)
-internal/domain       entities (Event) + ports (EventSource, Notifier, Filter, Gate, CheckpointStore, ProcessedLog)
-internal/service      use case: Poller, AttributeFilter (stateless), Throttle (stateful gate)
-internal/infra/
-  frigate             EventSource adapter (HTTP, pagination, tolerant JSON decoding)
-  telegram            Notifier adapter (Bot API, message formatting, token scrubbing)
-  storage             SQLite adapter: checkpoint + processed-event history (pure Go, no CGO)
-  httpx               shared *http.Client factory with retry transport
-```
-
-Dependency rule: `cmd -> service/infra/config -> domain`. `domain` and `service` never import
-`infra`; everything crosses a layer boundary through an interface, so each piece is
-unit-testable with fakes.
-
-## Extending
-
-* **New automation / channel** (webhook, MQTT, Home Assistant, Discord): implement
-  `domain.Notifier` in `internal/infra/<name>`, construct it in `main.go`. To run several,
-  add a small fan-out `Notifier` that calls each one. Note that an event is marked "sent"
-  only when the notifier returns nil, so a fan-out should either succeed as a whole or
-  track delivery per target.
-* **New stateless rules** (score threshold, zones, time of day): implement `domain.Filter`.
-* **New stateful rules** (quiet hours, daily caps): implement `domain.Gate`.
-* **Different persistence**: implement `domain.CheckpointStore` and `domain.ProcessedLog`.
-* **Attach snapshots/clips**: extend `telegram.Notifier` to call `sendPhoto` using
-  Frigate's `/api/events/<id>/snapshot.jpg`; the `Event` already carries `HasSnapshot`/`HasClip`.
+SQLite at `DB_PATH` (WAL), schema versioned with `PRAGMA user_version` (`migrations` in
+`internal/infra/storage/sqlite.go`). Tables: `checkpoint`, `events`, `deliveries`
+(per event + subscription: sent/skipped + reason), `job_runs`. Rows older than
+`DB_RETENTION_HOURS` are pruned hourly. Inspect:
+`docker cp frigate-telegram-poller:/data/poller.db . && sqlite3 poller.db 'select * from deliveries order by at_ms desc limit 20'`
 
 ## Configuration
 
 | Variable | Default | Notes |
 |---|---|---|
-| `TELEGRAM_TOKEN` | – | required |
-| `TELEGRAM_CHAT_ID` | – | required |
+| `SUBSCRIPTIONS` | empty | enabled subscriptions; empty = none |
+| `TELEGRAM_TOKEN` / `TELEGRAM_CHAT_ID` | empty | required if telegram subscription or digest is enabled |
+| `TELEGRAM_API_URL` | `https://api.telegram.org` | for a local Bot API server |
 | `FRIGATE_URL` | `http://frigate:5000` | |
 | `FRIGATE_VERIFY_TLS` | `true` | `false` for self-signed certs |
 | `POLL_INTERVAL` | `10` | seconds |
 | `OVERLAP_SECONDS` | `30` | re-read window before checkpoint |
-| `INITIAL_LOOKBACK_SECONDS` | `300` | used when no state file exists |
-| `MAX_RETRY_SECONDS` | `600` | give up on failed deliveries older than this |
-| `ALLOWED_LABELS` | `person,car` | empty = all |
-| `ALLOWED_CAMERAS` | empty | empty = all |
-| `THROTTLE_SECONDS` / `THROTTLE_BY` / `THROTTLE_PER_LABEL` | `0` / `label,sub_label` / empty | see Throttling |
-| `DB_PATH` | `/data/poller.db` | SQLite file |
-| `DB_RETENTION_HOURS` | `720` | must exceed the largest throttle gap |
+| `INITIAL_LOOKBACK_SECONDS` | `300` | used when there is no saved checkpoint |
+| `MAX_RETRY_SECONDS` | `600` | give up on failed handling older than this |
+| `MAX_EVENT_SECONDS` | `600` | longest expected event; checkpoint trails "now" by at most this |
+| `ALLOWED_LABELS` / `ALLOWED_CAMERAS` | `person,car` / empty | which events are stored; empty = all |
+| `THROTTLE_SECONDS` / `THROTTLE_BY` / `THROTTLE_PER_LABEL` | `0` / `label,sub_label` / empty | telegram subscription |
+| `DIGEST_ENABLED` | `false` | |
+| `DIGEST_INTERVAL_SECONDS` | `3600` | |
+| `DIGEST_CLIP_BASE_URL` | `FRIGATE_URL` | scheme + host for clip links |
+| `DIGEST_SKIP_EMPTY` | `true` | |
+| `DB_PATH` / `DB_RETENTION_HOURS` | `/data/poller.db` / `720` | retention must exceed throttle gaps and digest interval |
 | `HTTP_TIMEOUT_SECONDS` | `15` | |
-| `TELEGRAM_API_URL` | `https://api.telegram.org` | for a local Bot API server |
 | `LOG_LEVEL` / `LOG_FORMAT` | `INFO` / `text` | `text` or `json` |
 
-## Behaviour changes vs. the Python version
+## Upgrading from the previous version
 
-* Invalid config (bad number, missing Telegram credentials) fails fast at startup instead of
-  silently falling back to defaults.
-* A failed Telegram delivery now holds the checkpoint back (until `MAX_RETRY_SECONDS`), so the
-  event is retried instead of being lost once it leaves the overlap window.
-* State is saved right after each successful send, so a crash/shutdown can't cause duplicates.
-* Frigate pagination is followed (the original read only the first 100 events).
-* Retries: 502/503/504 for all requests; network errors only for GET (never re-POST a message
-  after an ambiguous failure).
-* Timestamps in messages are ISO-8601 UTC with milliseconds, e.g. `2026-12-18T05:46:17.220Z`.
-* State moved from `poller_state.json` to SQLite (`STATE_FILE` is gone). The old file is not
-  imported: on first start the poller looks back `INITIAL_LOOKBACK_SECONDS` and may re-notify
-  events from that window once. Set it to `0` to start from "now".
-* The container runs as non-root, with a read-only root filesystem and a named volume for state.
+* Notifications are now off unless `SUBSCRIPTIONS=telegram`; the Telegram credentials are no
+  longer mandatory.
+* `ALLOWED_LABELS` / `ALLOWED_CAMERAS` now decide which events are *stored* (and therefore
+  appear in the digest), not only which are notified.
+* The old `processed_events` table is dropped by the migration. Events from the last
+  `INITIAL_LOOKBACK_SECONDS` may be notified once more if you enable the subscription right away.

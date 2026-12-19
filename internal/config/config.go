@@ -14,7 +14,18 @@ import (
 	"frigate-telegram-poller/internal/domain"
 )
 
+// Names of the supported event subscriptions (values of SUBSCRIPTIONS).
+const SubscriptionTelegram = "telegram"
+
 type Config struct {
+	// Subscriptions lists the enabled event subscriptions. Empty = none.
+	Subscriptions []string
+	Digest        struct {
+		Enabled     bool
+		Interval    time.Duration // length of each reporting period
+		ClipBaseURL string        // scheme + host used to build clip links
+		SkipEmpty   bool
+	}
 	Frigate struct {
 		URL       string
 		VerifyTLS bool
@@ -29,6 +40,7 @@ type Config struct {
 		Overlap         time.Duration
 		InitialLookback time.Duration
 		MaxRetryAge     time.Duration
+		MaxEventAge     time.Duration
 	}
 	Filter struct {
 		Labels  []string // empty = allow all
@@ -50,6 +62,21 @@ type Config struct {
 	}
 }
 
+// HasSubscription reports whether the named subscription is enabled.
+func (c Config) HasSubscription(name string) bool {
+	for _, s := range c.Subscriptions {
+		if s == name {
+			return true
+		}
+	}
+	return false
+}
+
+// UsesTelegram reports whether anything needs the Telegram client.
+func (c Config) UsesTelegram() bool {
+	return c.HasSubscription(SubscriptionTelegram) || c.Digest.Enabled
+}
+
 // LookupFunc matches os.LookupEnv so tests can inject values.
 type LookupFunc func(key string) (string, bool)
 
@@ -64,6 +91,23 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 	c.Frigate.URL = r.str("FRIGATE_URL", "http://frigate:5000")
 	c.Frigate.VerifyTLS = r.boolean("FRIGATE_VERIFY_TLS", true)
 
+	for _, name := range r.csv("SUBSCRIPTIONS", "") {
+		name = strings.ToLower(name)
+		switch name {
+		case SubscriptionTelegram:
+			if !c.HasSubscription(name) {
+				c.Subscriptions = append(c.Subscriptions, name)
+			}
+		default:
+			r.errs = append(r.errs, fmt.Errorf("SUBSCRIPTIONS: unknown subscription %q (supported: %s)", name, SubscriptionTelegram))
+		}
+	}
+
+	c.Digest.Enabled = r.boolean("DIGEST_ENABLED", false)
+	c.Digest.Interval = r.seconds("DIGEST_INTERVAL_SECONDS", time.Hour)
+	c.Digest.ClipBaseURL = strings.TrimRight(r.str("DIGEST_CLIP_BASE_URL", c.Frigate.URL), "/")
+	c.Digest.SkipEmpty = r.boolean("DIGEST_SKIP_EMPTY", true)
+
 	c.Telegram.Token = r.str("TELEGRAM_TOKEN", "")
 	c.Telegram.ChatID = r.str("TELEGRAM_CHAT_ID", "")
 	c.Telegram.APIURL = r.str("TELEGRAM_API_URL", "https://api.telegram.org")
@@ -72,6 +116,7 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 	c.Poller.Overlap = r.seconds("OVERLAP_SECONDS", 30*time.Second)
 	c.Poller.InitialLookback = r.seconds("INITIAL_LOOKBACK_SECONDS", 300*time.Second)
 	c.Poller.MaxRetryAge = r.seconds("MAX_RETRY_SECONDS", 600*time.Second)
+	c.Poller.MaxEventAge = r.seconds("MAX_EVENT_SECONDS", 600*time.Second)
 
 	c.Filter.Labels = r.csv("ALLOWED_LABELS", "person,car")
 	c.Filter.Cameras = r.csv("ALLOWED_CAMERAS", "")
@@ -105,17 +150,30 @@ func (c Config) validate(r *reader) {
 	if u, err := url.Parse(c.Frigate.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		add("FRIGATE_URL %q must be an http(s) URL", c.Frigate.URL)
 	}
-	if c.Telegram.Token == "" {
-		add("TELEGRAM_TOKEN is required")
+	if c.UsesTelegram() {
+		if c.Telegram.Token == "" {
+			add("TELEGRAM_TOKEN is required when the telegram subscription or the digest is enabled")
+		}
+		if c.Telegram.ChatID == "" {
+			add("TELEGRAM_CHAT_ID is required when the telegram subscription or the digest is enabled")
+		}
 	}
-	if c.Telegram.ChatID == "" {
-		add("TELEGRAM_CHAT_ID is required")
+	if c.Digest.Enabled {
+		if c.Digest.Interval <= 0 {
+			add("DIGEST_INTERVAL_SECONDS must be > 0")
+		}
+		if u, err := url.Parse(c.Digest.ClipBaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			add("DIGEST_CLIP_BASE_URL %q must be an http(s) URL", c.Digest.ClipBaseURL)
+		}
+		if c.DB.Retention > 0 && c.Digest.Interval > c.DB.Retention {
+			add("DB_RETENTION_HOURS must be longer than DIGEST_INTERVAL_SECONDS")
+		}
 	}
 	if c.Poller.Interval <= 0 {
 		add("POLL_INTERVAL must be > 0")
 	}
-	if c.Poller.Overlap < 0 || c.Poller.InitialLookback < 0 || c.Poller.MaxRetryAge < 0 {
-		add("OVERLAP_SECONDS, INITIAL_LOOKBACK_SECONDS and MAX_RETRY_SECONDS must be >= 0")
+	if c.Poller.Overlap < 0 || c.Poller.InitialLookback < 0 || c.Poller.MaxRetryAge < 0 || c.Poller.MaxEventAge < 0 {
+		add("OVERLAP_SECONDS, INITIAL_LOOKBACK_SECONDS, MAX_RETRY_SECONDS and MAX_EVENT_SECONDS must be >= 0")
 	}
 	if c.HTTPTimeout <= 0 {
 		add("HTTP_TIMEOUT_SECONDS must be > 0")

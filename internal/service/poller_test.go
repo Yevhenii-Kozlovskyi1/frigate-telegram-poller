@@ -56,63 +56,126 @@ func (m *memCheckpoint) SetCheckpoint(_ context.Context, t time.Time) error {
 	return nil
 }
 
-type memLog struct {
-	recs map[string]domain.ProcessedRecord
+type memEvents struct {
+	byID    map[string]domain.Event
+	created map[string]time.Time
+	order   []string
 }
 
-func newMemLog() *memLog { return &memLog{recs: map[string]domain.ProcessedRecord{}} }
+func newMemEvents() *memEvents {
+	return &memEvents{byID: map[string]domain.Event{}, created: map[string]time.Time{}}
+}
 
-func (m *memLog) IsProcessed(_ context.Context, id string) (bool, error) {
-	_, ok := m.recs[id]
+func (m *memEvents) Exists(_ context.Context, id string) (bool, error) {
+	_, ok := m.byID[id]
 	return ok, nil
 }
 
-func (m *memLog) Record(_ context.Context, r domain.ProcessedRecord) error {
-	m.recs[r.EventID] = r
+func (m *memEvents) Save(_ context.Context, ev domain.Event, at time.Time) error {
+	if _, ok := m.byID[ev.ID]; ok {
+		return nil
+	}
+	m.byID[ev.ID], m.created[ev.ID] = ev, at
+	m.order = append(m.order, ev.ID)
 	return nil
 }
 
-func (m *memLog) LastSentAt(_ context.Context, ev domain.Event, dims []domain.Dimension) (time.Time, bool, error) {
+func (m *memEvents) ListCreatedBetween(_ context.Context, from, to time.Time) ([]domain.Event, error) {
+	var out []domain.Event
+	for _, id := range m.order {
+		if c := m.created[id]; !c.Before(from) && c.Before(to) {
+			out = append(out, m.byID[id])
+		}
+	}
+	return out, nil
+}
+
+func (m *memEvents) Prune(context.Context, time.Time) (int64, error) { return 0, nil }
+
+type memDeliveries struct {
+	events *memEvents
+	recs   map[string]domain.Delivery
+}
+
+func newMemDeliveries(e *memEvents) *memDeliveries {
+	return &memDeliveries{events: e, recs: map[string]domain.Delivery{}}
+}
+
+func dkey(id, sub string) string { return id + "|" + sub }
+
+func (m *memDeliveries) IsHandled(_ context.Context, id, sub string) (bool, error) {
+	_, ok := m.recs[dkey(id, sub)]
+	return ok, nil
+}
+
+func (m *memDeliveries) RecordDelivery(_ context.Context, d domain.Delivery) error {
+	m.recs[dkey(d.EventID, d.Subscription)] = d
+	return nil
+}
+
+func (m *memDeliveries) LastSentAt(_ context.Context, sub string, ev domain.Event, dims []domain.Dimension) (time.Time, bool, error) {
 	var best time.Time
 	found := false
-	for _, r := range m.recs {
-		if r.Status != domain.StatusSent {
+	for _, d := range m.recs {
+		if d.Subscription != sub || d.Status != domain.DeliverySent {
 			continue
 		}
-		rev := domain.Event{Label: r.Label, SubLabel: r.SubLabel, Camera: r.Camera}
+		other := m.events.byID[d.EventID]
 		match := true
-		for _, d := range dims {
-			if rev.Value(d) != ev.Value(d) {
+		for _, dim := range dims {
+			if other.Value(dim) != ev.Value(dim) {
 				match = false
 			}
 		}
-		if match && (!found || r.At.After(best)) {
-			best, found = r.At, true
+		if match && (!found || d.At.After(best)) {
+			best, found = d.At, true
 		}
 	}
 	return best, found, nil
 }
 
-func (m *memLog) Prune(context.Context, time.Time) (int64, error) { return 0, nil }
+// recordingSub is a minimal domain.Subscription.
+type recordingSub struct {
+	name    string
+	handled []string
+	fail    map[string]bool
+	skip    bool
+}
+
+func (s *recordingSub) Name() string { return s.name }
+
+func (s *recordingSub) Handle(_ context.Context, ev domain.Event) (domain.Outcome, error) {
+	if s.fail[ev.ID] {
+		return domain.Outcome{}, errors.New("boom")
+	}
+	s.handled = append(s.handled, ev.ID)
+	if s.skip {
+		return domain.Outcome{Delivered: false, Reason: "not interested"}, nil
+	}
+	return domain.Outcome{Delivered: true}, nil
+}
 
 // ---- helpers ----
 
 var testNow = time.Unix(1_700_000_000, 0).UTC()
 
 type harness struct {
-	src *fakeSource
-	n   *fakeNotifier
-	cp  *memCheckpoint
-	log *memLog
-	p   *Poller
-	now time.Time
+	src        *fakeSource
+	cp         *memCheckpoint
+	events     *memEvents
+	deliveries *memDeliveries
+	p          *Poller
+	now        time.Time
 }
 
-func newHarness(throttle ThrottleOptions) *harness {
-	h := &harness{src: &fakeSource{}, n: &fakeNotifier{}, cp: &memCheckpoint{}, log: newMemLog(), now: testNow}
-	h.p = NewPoller(h.src, h.n, h.cp, h.log,
+func newHarness() *harness {
+	e := newMemEvents()
+	return &harness{src: &fakeSource{}, cp: &memCheckpoint{}, events: e, deliveries: newMemDeliveries(e), now: testNow}
+}
+
+func (h *harness) build(subs ...domain.Subscription) *harness {
+	h.p = NewPoller(h.src, h.events, h.deliveries, h.cp, subs,
 		NewAttributeFilter([]string{"person"}, nil),
-		NewThrottle(h.log, throttle),
 		Options{PollInterval: time.Second, Overlap: 30 * time.Second, InitialLookback: 5 * time.Minute, MaxRetryAge: 10 * time.Minute},
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	h.p.now = func() time.Time { return h.now }
@@ -139,53 +202,94 @@ func (h *harness) poll(t *testing.T) {
 
 // ---- tests ----
 
-func TestPollOnce_SendsFilteredAndDeduplicates(t *testing.T) {
-	h := newHarness(ThrottleOptions{})
+func TestPollOnce_StoresDispatchesAndDeduplicates(t *testing.T) {
+	sub := &recordingSub{name: "rec"}
+	h := newHarness().build(sub)
 	h.src.events = []domain.Event{ev("a", "person", 60*time.Second), ev("b", "dog", 50*time.Second)}
 
 	h.poll(t)
 	h.poll(t) // same events returned again (overlap window)
 
-	if len(h.n.sent) != 1 || h.n.sent[0] != "a" {
-		t.Fatalf("sent = %v, want [a]", h.n.sent)
+	if len(sub.handled) != 1 || sub.handled[0] != "a" {
+		t.Fatalf("handled = %v, want [a]", sub.handled)
 	}
-	if r := h.log.recs["a"]; r.Status != domain.StatusSent {
-		t.Fatalf("record for a = %+v", r)
+	if ok, _ := h.events.Exists(context.Background(), "a"); !ok {
+		t.Fatal("event a should be stored")
 	}
-	if _, ok := h.log.recs["b"]; ok {
-		t.Fatal("filtered events must not be recorded")
+	if ok, _ := h.events.Exists(context.Background(), "b"); ok {
+		t.Fatal("filtered events must not be stored")
+	}
+	if d := h.deliveries.recs[dkey("a", "rec")]; d.Status != domain.DeliverySent {
+		t.Fatalf("delivery = %+v", d)
 	}
 	if !h.cp.t.After(testNow.Add(-5 * time.Minute)) {
 		t.Fatalf("checkpoint did not advance: %v", h.cp.t)
 	}
 }
 
-func TestPollOnce_FailedDeliveryIsRetriedAndHoldsCheckpoint(t *testing.T) {
-	h := newHarness(ThrottleOptions{})
-	failing := ev("a", "person", 60*time.Second)
-	h.src.events = []domain.Event{failing, ev("b", "person", 20*time.Second)}
-	h.n.fail = map[string]bool{"a": true}
+func TestPollOnce_NoSubscriptionsStillStoresEvents(t *testing.T) {
+	h := newHarness().build() // every subscription disabled
+	h.src.events = []domain.Event{ev("a", "person", 60*time.Second)}
 
 	h.poll(t)
-	if len(h.n.sent) != 1 || h.n.sent[0] != "b" {
-		t.Fatalf("sent = %v, want [b]", h.n.sent)
+
+	if ok, _ := h.events.Exists(context.Background(), "a"); !ok {
+		t.Fatal("events must be stored even without subscriptions (the digest needs them)")
+	}
+	if len(h.deliveries.recs) != 0 {
+		t.Fatalf("unexpected deliveries: %v", h.deliveries.recs)
+	}
+	if !h.cp.t.After(testNow.Add(-5 * time.Minute)) {
+		t.Fatalf("checkpoint did not advance: %v", h.cp.t)
+	}
+}
+
+func TestPollOnce_SkippedOutcomeIsRecordedAndNotRetried(t *testing.T) {
+	sub := &recordingSub{name: "rec", skip: true}
+	h := newHarness().build(sub)
+	h.src.events = []domain.Event{ev("a", "person", 60*time.Second)}
+
+	h.poll(t)
+	h.poll(t)
+
+	if d := h.deliveries.recs[dkey("a", "rec")]; d.Status != domain.DeliverySkipped || d.Reason == "" {
+		t.Fatalf("delivery = %+v", d)
+	}
+	if len(sub.handled) != 1 {
+		t.Fatalf("skipped event handled again: %v", sub.handled)
+	}
+}
+
+func TestPollOnce_FailedSubscriptionIsRetriedAndHoldsCheckpoint(t *testing.T) {
+	good := &recordingSub{name: "good"}
+	bad := &recordingSub{name: "bad", fail: map[string]bool{"a": true}}
+	h := newHarness().build(good, bad)
+	failing := ev("a", "person", 60*time.Second)
+	h.src.events = []domain.Event{failing, ev("b", "person", 20*time.Second)}
+
+	h.poll(t)
+	if len(good.handled) != 2 || len(bad.handled) != 1 || bad.handled[0] != "b" {
+		t.Fatalf("good=%v bad=%v", good.handled, bad.handled)
 	}
 	if h.cp.t.After(failing.StartTime) {
 		t.Fatalf("checkpoint %v advanced past failed event %v", h.cp.t, failing.StartTime)
 	}
 
-	h.n.fail = nil // Telegram recovers
+	bad.fail = nil // the downstream recovers
 	h.poll(t)
-	if len(h.n.sent) != 2 || h.n.sent[1] != "a" {
-		t.Fatalf("sent = %v, want [b a]", h.n.sent)
+	if len(bad.handled) != 2 || bad.handled[1] != "a" {
+		t.Fatalf("bad = %v, want a to be retried", bad.handled)
+	}
+	if len(good.handled) != 2 {
+		t.Fatalf("good subscription must not see a again: %v", good.handled)
 	}
 }
 
 func TestPollOnce_GivesUpOnOldFailedEvents(t *testing.T) {
-	h := newHarness(ThrottleOptions{})
+	bad := &recordingSub{name: "bad", fail: map[string]bool{"a": true}}
+	h := newHarness().build(bad)
 	old := ev("a", "person", 20*time.Minute) // older than MaxRetryAge
 	h.src.events = []domain.Event{old}
-	h.n.fail = map[string]bool{"a": true}
 	h.cp.t, h.cp.set = testNow.Add(-25*time.Minute), true
 
 	h.poll(t)
@@ -195,19 +299,19 @@ func TestPollOnce_GivesUpOnOldFailedEvents(t *testing.T) {
 }
 
 func TestPollOnce_FetchErrorLeavesStateUntouched(t *testing.T) {
-	h := newHarness(ThrottleOptions{})
+	h := newHarness().build(&recordingSub{name: "rec"})
 	h.src.err = errors.New("frigate down")
 
 	if err := h.p.PollOnce(context.Background()); err == nil {
 		t.Fatal("expected error")
 	}
-	if h.cp.saves != 0 || len(h.log.recs) != 0 {
+	if h.cp.saves != 0 || len(h.events.byID) != 0 || len(h.deliveries.recs) != 0 {
 		t.Fatal("state must not change when the fetch fails")
 	}
 }
 
 func TestPollOnce_UsesInitialLookbackAndOverlap(t *testing.T) {
-	h := newHarness(ThrottleOptions{})
+	h := newHarness().build()
 	h.poll(t)
 	want := testNow.Add(-5*time.Minute - 30*time.Second)
 	if !h.src.after.Equal(want) {
@@ -215,50 +319,32 @@ func TestPollOnce_UsesInitialLookbackAndOverlap(t *testing.T) {
 	}
 }
 
-func TestPollOnce_ThrottleSkipsWithinGapAndProceedsAfter(t *testing.T) {
-	h := newHarness(ThrottleOptions{
-		MinGap: time.Minute,
-		By:     []domain.Dimension{domain.DimLabel, domain.DimSubLabel},
-	})
-	h.src.events = []domain.Event{
-		ev("a", "person", 40*time.Second),
-		ev("b", "person", 30*time.Second),           // same key as a, within gap -> skipped
-		evSub("c", "person", "bob", 20*time.Second), // different sub_label -> sent
-	}
+func TestPollOnce_CheckpointTrailsNowWhenNoEvents(t *testing.T) {
+	h := newHarness().build()
+	h.p.opts.MaxEventAge = 2 * time.Minute
 
-	h.poll(t)
-	if got := h.n.sent; len(got) != 2 || got[0] != "a" || got[1] != "c" {
-		t.Fatalf("sent = %v, want [a c]", got)
+	h.poll(t) // no events; initial checkpoint is now-5m
+	if want := testNow.Add(-2 * time.Minute); !h.cp.t.Equal(want) {
+		t.Fatalf("checkpoint = %v, want %v", h.cp.t, want)
 	}
-	if r := h.log.recs["b"]; r.Status != domain.StatusSkipped || r.Reason == "" {
-		t.Fatalf("b should be recorded as skipped with a reason: %+v", r)
-	}
+	saves := h.cp.saves
 
-	// The gap elapses while b is still inside the overlap window: b must NOT be sent late.
-	h.now = testNow.Add(2 * time.Minute)
+	h.now = testNow.Add(10 * time.Second) // less than a minute of drift: no new write
 	h.poll(t)
-	if len(h.n.sent) != 2 {
-		t.Fatalf("stale skipped event was sent later: %v", h.n.sent)
-	}
-
-	// A genuinely new event after the gap goes through.
-	h.src.events = append(h.src.events, ev("d", "person", -90*time.Second))
-	h.poll(t)
-	if got := h.n.sent; len(got) != 3 || got[2] != "d" {
-		t.Fatalf("sent = %v, want d to be sent after the gap", got)
+	if h.cp.saves != saves {
+		t.Fatalf("checkpoint written again after only 10s (%d -> %d)", saves, h.cp.saves)
 	}
 }
 
-func TestPollOnce_ThrottlePerLabelOverride(t *testing.T) {
-	h := newHarness(ThrottleOptions{
-		MinGap:   time.Hour,
-		By:       []domain.Dimension{domain.DimLabel},
-		PerLabel: map[string]time.Duration{"person": 0}, // person is never throttled
-	})
-	h.src.events = []domain.Event{ev("a", "person", 40*time.Second), ev("b", "person", 30*time.Second)}
+func TestPollOnce_FloorDoesNotOverrideRetryHold(t *testing.T) {
+	bad := &recordingSub{name: "bad", fail: map[string]bool{"a": true}}
+	h := newHarness().build(bad)
+	h.p.opts.MaxEventAge = time.Minute
+	failing := ev("a", "person", 5*time.Minute)
+	h.src.events = []domain.Event{failing}
 
 	h.poll(t)
-	if len(h.n.sent) != 2 {
-		t.Fatalf("sent = %v, want both", h.n.sent)
+	if h.cp.t.After(failing.StartTime) {
+		t.Fatalf("checkpoint %v moved past an event still being retried", h.cp.t)
 	}
 }

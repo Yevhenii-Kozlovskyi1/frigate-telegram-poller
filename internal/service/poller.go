@@ -16,21 +16,27 @@ type Options struct {
 	PollInterval    time.Duration
 	Overlap         time.Duration // re-read window before the checkpoint
 	InitialLookback time.Duration // used when there is no saved checkpoint
-	MaxRetryAge     time.Duration // stop retrying failed deliveries after this age
-	Retention       time.Duration // how long history is kept; 0 = forever
+	MaxRetryAge     time.Duration // stop retrying failed handling after this age
+	// MaxEventAge is the longest event duration you expect. The checkpoint is
+	// allowed to trail "now" by this much (and no more), so quiet periods do not
+	// make the query window grow forever. Frigate filters by event start time, so
+	// the checkpoint must not get closer to "now" than the longest event, or an
+	// event that is still in progress could be missed. 0 disables the floor.
+	MaxEventAge time.Duration
+	Retention   time.Duration // how long events/history are kept; 0 = forever
 }
 
-// Poller syncs events from an EventSource and, for events that pass the
-// filter and the gate, hands them to a Notifier.
+// Poller syncs events from an EventSource, stores them, and hands each one to
+// every enabled Subscription. Subscriptions decide on their own what to do.
 //
-// Pipeline per event:  dedup -> Filter (stateless) -> Gate (stateful) -> Notifier -> record
+// Pipeline per event:  Filter -> store -> for each Subscription: Handle -> record outcome
 type Poller struct {
 	source      domain.EventSource
-	notifier    domain.Notifier
+	events      domain.EventStore
+	deliveries  domain.DeliveryLog
 	checkpoints domain.CheckpointStore
-	history     domain.ProcessedLog
+	subs        []domain.Subscription
 	filter      domain.Filter
-	gate        domain.Gate
 	opts        Options
 	log         *slog.Logger
 	now         func() time.Time
@@ -42,21 +48,21 @@ type Poller struct {
 
 func NewPoller(
 	source domain.EventSource,
-	notifier domain.Notifier,
+	events domain.EventStore,
+	deliveries domain.DeliveryLog,
 	checkpoints domain.CheckpointStore,
-	history domain.ProcessedLog,
+	subs []domain.Subscription,
 	filter domain.Filter,
-	gate domain.Gate,
 	opts Options,
 	log *slog.Logger,
 ) *Poller {
 	return &Poller{
 		source:      source,
-		notifier:    notifier,
+		events:      events,
+		deliveries:  deliveries,
 		checkpoints: checkpoints,
-		history:     history,
+		subs:        subs,
 		filter:      filter,
-		gate:        gate,
 		opts:        opts,
 		log:         log,
 		now:         time.Now,
@@ -84,7 +90,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	}
 }
 
-// PollOnce runs a single fetch -> process -> persist cycle.
+// PollOnce runs a single fetch -> store -> dispatch -> persist cycle.
 func (p *Poller) PollOnce(ctx context.Context) error {
 	if !p.loaded {
 		p.loadCheckpoint(ctx)
@@ -98,12 +104,12 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 	}
 	p.log.Debug("poll cycle", "checkpoint", checkpoint, "after", after, "before", now)
 
-	events, err := p.source.ListEvents(ctx, after, now)
+	fetched, err := p.source.ListEvents(ctx, after, now)
 	if err != nil {
 		// Checkpoint untouched: the same window is retried next cycle.
 		return fmt.Errorf("fetch events: %w", err)
 	}
-	p.log.Debug("fetched events", "count", len(events))
+	p.log.Debug("fetched events", "count", len(fetched))
 
 	maxSeen := checkpoint
 	var holdAt time.Time // earliest start of an event we still need to (re)try
@@ -119,7 +125,7 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 		}
 	}
 
-	for _, ev := range events {
+	for _, ev := range fetched {
 		maxSeen = latest(maxSeen, ev.EndTime, ev.StartTime)
 		log := p.log.With("event_id", ev.ID, "camera", ev.Camera, "label", ev.Label, "sub_label", ev.SubLabel)
 
@@ -127,50 +133,38 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 			log.Debug("skip: missing event id")
 			continue
 		}
-		done, err := p.history.IsProcessed(ctx, ev.ID)
-		if err != nil {
-			retryLater(log, ev, "history lookup failed", err)
-			continue
-		}
-		if done {
-			log.Debug("skip: already processed")
-			continue
-		}
 		if ok, reason := p.filter.Allow(ev); !ok {
 			log.Debug("skip: filtered out", "reason", reason)
 			continue
 		}
 
-		allowed, reason, err := p.gate.Allow(ctx, ev, now)
+		stored, err := p.events.Exists(ctx, ev.ID)
 		if err != nil {
-			retryLater(log, ev, "gate check failed", err)
+			retryLater(log, ev, "event lookup failed", err)
 			continue
 		}
-		if !allowed {
-			log.Info("notification skipped by gate", "reason", reason)
-			// Record it, otherwise the overlap window would re-evaluate the event
-			// later, when the gap has elapsed, and send a stale notification.
-			if err := p.history.Record(ctx, domain.NewRecord(ev, domain.StatusSkipped, reason, p.now())); err != nil {
-				retryLater(log, ev, "could not record skipped event", err)
+		if !stored {
+			if err := p.events.Save(ctx, ev, p.now()); err != nil {
+				retryLater(log, ev, "could not store event", err)
+				continue
 			}
-			continue
+			log.Debug("event stored")
 		}
 
-		if err := p.notifier.Notify(ctx, ev); err != nil {
-			retryLater(log, ev, "notification failed", err)
-			continue
-		}
-		log.Info("notification sent")
-		if err := p.history.Record(ctx, domain.NewRecord(ev, domain.StatusSent, "", p.now())); err != nil {
-			// Delivered but not recorded: do not hold the checkpoint (that would
-			// guarantee a duplicate); just make the problem visible.
-			log.Error("notification sent but could not be recorded; a duplicate is possible", "error", err)
+		for _, sub := range p.subs {
+			p.dispatch(ctx, sub, ev, log, retryLater)
 		}
 	}
 
 	next := maxSeen
 	if !holdAt.IsZero() && holdAt.Before(next) {
 		next = holdAt // do not advance past an event we still have to handle
+	}
+	if holdAt.IsZero() && p.opts.MaxEventAge > 0 {
+		// Jump forward only in steps of >= 1 minute to avoid a database write every cycle.
+		if floor := now.Add(-p.opts.MaxEventAge); floor.Sub(next) >= time.Minute {
+			next = floor
+		}
 	}
 	if next.After(checkpoint) {
 		p.log.Debug("advancing checkpoint", "from", checkpoint, "to", next)
@@ -180,6 +174,53 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 		p.checkpoint = next
 	}
 	return nil
+}
+
+// dispatch hands one event to one subscription, unless that subscription has
+// already handled it, and records the outcome.
+func (p *Poller) dispatch(
+	ctx context.Context,
+	sub domain.Subscription,
+	ev domain.Event,
+	evLog *slog.Logger,
+	retryLater func(*slog.Logger, domain.Event, string, error),
+) {
+	subLog := evLog.With("subscription", sub.Name())
+
+	handled, err := p.deliveries.IsHandled(ctx, ev.ID, sub.Name())
+	if err != nil {
+		retryLater(subLog, ev, "delivery lookup failed", err)
+		return
+	}
+	if handled {
+		subLog.Debug("skip: already handled")
+		return
+	}
+
+	out, err := sub.Handle(ctx, ev)
+	if err != nil {
+		retryLater(subLog, ev, "subscription failed", err)
+		return
+	}
+
+	status := domain.DeliverySkipped
+	if out.Delivered {
+		status = domain.DeliverySent
+		subLog.Info("event delivered")
+	} else {
+		subLog.Info("event skipped by subscription", "reason", out.Reason)
+	}
+
+	rec := domain.Delivery{EventID: ev.ID, Subscription: sub.Name(), Status: status, Reason: out.Reason, At: p.now()}
+	if err := p.deliveries.RecordDelivery(ctx, rec); err != nil {
+		if out.Delivered {
+			// Delivered but not recorded: do not hold the checkpoint (that would
+			// guarantee a duplicate); just make the problem visible.
+			subLog.Error("event delivered but could not be recorded; a duplicate is possible", "error", err)
+			return
+		}
+		retryLater(subLog, ev, "could not record skipped delivery", err)
+	}
 }
 
 func (p *Poller) loadCheckpoint(ctx context.Context) {
@@ -204,7 +245,7 @@ func (p *Poller) loadCheckpoint(ctx context.Context) {
 	p.loaded = true
 }
 
-// maybePrune deletes old history at most once an hour.
+// maybePrune deletes old events at most once an hour.
 func (p *Poller) maybePrune(ctx context.Context) {
 	if p.opts.Retention <= 0 {
 		return
@@ -214,12 +255,12 @@ func (p *Poller) maybePrune(ctx context.Context) {
 		return
 	}
 	p.lastPrune = now
-	n, err := p.history.Prune(ctx, now.Add(-p.opts.Retention))
+	n, err := p.events.Prune(ctx, now.Add(-p.opts.Retention))
 	if err != nil {
-		p.log.Error("history prune failed", "error", err)
+		p.log.Error("prune failed", "error", err)
 		return
 	}
-	p.log.Debug("history pruned", "deleted", n, "retention", p.opts.Retention)
+	p.log.Debug("pruned", "deleted_events", n, "retention", p.opts.Retention)
 }
 
 func latest(base time.Time, candidates ...time.Time) time.Time {

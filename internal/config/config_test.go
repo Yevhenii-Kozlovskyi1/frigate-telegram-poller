@@ -12,6 +12,64 @@ func lookupFrom(m map[string]string) LookupFunc {
 	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
 }
 
+func TestLoadFrom_DefaultsEnableNothing(t *testing.T) {
+	cfg, err := LoadFrom(lookupFrom(map[string]string{})) // no Telegram credentials needed
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Subscriptions) != 0 || cfg.Digest.Enabled || cfg.UsesTelegram() {
+		t.Fatalf("everything must be disabled by default: %+v", cfg)
+	}
+}
+
+func TestLoadFrom_Subscriptions(t *testing.T) {
+	cfg, err := LoadFrom(lookupFrom(map[string]string{
+		"SUBSCRIPTIONS": "Telegram, telegram", "TELEGRAM_TOKEN": "t", "TELEGRAM_CHAT_ID": "1",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Subscriptions) != 1 || !cfg.HasSubscription("telegram") {
+		t.Fatalf("subscriptions = %v", cfg.Subscriptions)
+	}
+
+	if _, err := LoadFrom(lookupFrom(map[string]string{"SUBSCRIPTIONS": "carrier-pigeon"})); err == nil {
+		t.Fatal("unknown subscription must be rejected")
+	}
+	if _, err := LoadFrom(lookupFrom(map[string]string{"SUBSCRIPTIONS": "telegram"})); err == nil {
+		t.Fatal("telegram subscription requires credentials")
+	}
+}
+
+func TestLoadFrom_Digest(t *testing.T) {
+	base := map[string]string{"DIGEST_ENABLED": "true", "TELEGRAM_TOKEN": "t", "TELEGRAM_CHAT_ID": "1",
+		"FRIGATE_URL": "http://frigate:5000"}
+
+	cfg, err := LoadFrom(lookupFrom(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Digest.Interval != time.Hour || !cfg.Digest.SkipEmpty || cfg.Digest.ClipBaseURL != "http://frigate:5000" {
+		t.Fatalf("digest defaults = %+v", cfg.Digest)
+	}
+
+	base["DIGEST_CLIP_BASE_URL"] = "https://frigate.example.com/"
+	cfg, err = LoadFrom(lookupFrom(base))
+	if err != nil || cfg.Digest.ClipBaseURL != "https://frigate.example.com" {
+		t.Fatalf("clip base = %q, %v", cfg.Digest.ClipBaseURL, err)
+	}
+
+	base["DIGEST_CLIP_BASE_URL"] = "frigate.example.com"
+	if _, err := LoadFrom(lookupFrom(base)); err == nil {
+		t.Fatal("clip base URL without scheme must be rejected")
+	}
+	delete(base, "TELEGRAM_TOKEN")
+	base["DIGEST_CLIP_BASE_URL"] = "https://frigate.example.com"
+	if _, err := LoadFrom(lookupFrom(base)); err == nil {
+		t.Fatal("digest requires Telegram credentials")
+	}
+}
+
 func TestLoadFrom_Defaults(t *testing.T) {
 	cfg, err := LoadFrom(lookupFrom(map[string]string{"TELEGRAM_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"}))
 	if err != nil {
@@ -40,6 +98,7 @@ func TestLoadFrom_EmptyLabelsMeansAll(t *testing.T) {
 
 func TestLoadFrom_ReportsAllErrors(t *testing.T) {
 	_, err := LoadFrom(lookupFrom(map[string]string{
+		"SUBSCRIPTIONS":      "telegram",
 		"POLL_INTERVAL":      "abc",
 		"FRIGATE_URL":        "frigate:5000",
 		"FRIGATE_VERIFY_TLS": "maybe",

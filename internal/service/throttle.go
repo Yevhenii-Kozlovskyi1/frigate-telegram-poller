@@ -18,17 +18,17 @@ type ThrottleOptions struct {
 	PerLabel map[string]time.Duration
 }
 
-// Throttle is a domain.Gate: an event is allowed only if the time since the
-// last notification with the same key is at least the configured gap.
+// Throttle limits how often one subscription sends for the same key: an event
+// is allowed only if the time since that subscription's last "sent" delivery
+// with the same key is at least the configured gap.
 type Throttle struct {
-	history domain.ProcessedLog
-	opts    ThrottleOptions
+	deliveries   domain.DeliveryLog
+	subscription string
+	opts         ThrottleOptions
 }
 
-var _ domain.Gate = (*Throttle)(nil)
-
-func NewThrottle(history domain.ProcessedLog, opts ThrottleOptions) *Throttle {
-	return &Throttle{history: history, opts: opts}
+func NewThrottle(deliveries domain.DeliveryLog, subscription string, opts ThrottleOptions) *Throttle {
+	return &Throttle{deliveries: deliveries, subscription: subscription, opts: opts}
 }
 
 func (t *Throttle) Allow(ctx context.Context, ev domain.Event, now time.Time) (bool, string, error) {
@@ -40,7 +40,7 @@ func (t *Throttle) Allow(ctx context.Context, ev domain.Event, now time.Time) (b
 		return true, "throttling disabled", nil
 	}
 
-	last, found, err := t.history.LastSentAt(ctx, ev, t.opts.By)
+	last, found, err := t.deliveries.LastSentAt(ctx, t.subscription, ev, t.opts.By)
 	if err != nil {
 		return false, "", fmt.Errorf("throttle lookup: %w", err)
 	}
@@ -52,11 +52,4 @@ func (t *Throttle) Allow(ctx context.Context, ev domain.Event, now time.Time) (b
 			since.Round(time.Second), gap), nil
 	}
 	return true, "minimum gap elapsed", nil
-}
-
-// NoGate allows everything.
-type NoGate struct{}
-
-func (NoGate) Allow(context.Context, domain.Event, time.Time) (bool, string, error) {
-	return true, "", nil
 }

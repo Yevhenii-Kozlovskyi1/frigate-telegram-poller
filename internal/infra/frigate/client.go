@@ -85,7 +85,7 @@ func (c *Client) fetchPage(ctx context.Context, after, before time.Time, offset 
 		return nil, 0, fmt.Errorf("frigate: request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	c.log.Debug("frigate response", "status", resp.StatusCode, "elapsed", time.Since(start), "offset", offset)
+	c.log.Debug("frigate response", "url", endpoint, "status", resp.StatusCode, "elapsed", time.Since(start), "offset", offset)
 
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))

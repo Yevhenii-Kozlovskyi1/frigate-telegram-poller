@@ -1,5 +1,5 @@
-// Package telegram is the adapter that implements domain.Notifier
-// using the Telegram Bot API.
+// Package telegram is the adapter that implements domain.Notifier and
+// domain.DigestPublisher using the Telegram Bot API.
 package telegram
 
 import (
@@ -32,11 +32,15 @@ func New(apiURL, token, chatID string, httpClient *http.Client) *Notifier {
 	}
 }
 
-var _ domain.Notifier = (*Notifier)(nil)
+var (
+	_ domain.Notifier        = (*Notifier)(nil)
+	_ domain.DigestPublisher = (*Notifier)(nil)
+)
 
 type sendMessageRequest struct {
-	ChatID string `json:"chat_id"`
-	Text   string `json:"text"`
+	ChatID    string `json:"chat_id"`
+	Text      string `json:"text"`
+	ParseMode string `json:"parse_mode,omitempty"`
 }
 
 type apiResponse struct {
@@ -45,8 +49,25 @@ type apiResponse struct {
 	Description string `json:"description"`
 }
 
+// Notify sends a single event as plain text.
 func (n *Notifier) Notify(ctx context.Context, ev domain.Event) error {
-	payload, err := json.Marshal(sendMessageRequest{ChatID: n.chatID, Text: FormatMessage(ev)})
+	return n.send(ctx, FormatMessage(ev), "")
+}
+
+// PublishDigest sends the digest table, split into several messages if it is
+// too long for one. If a later part fails the whole digest is retried by the
+// caller, so an earlier part can appear twice.
+func (n *Notifier) PublishDigest(ctx context.Context, d domain.Digest) error {
+	for i, msg := range FormatDigest(d) {
+		if err := n.send(ctx, msg, "HTML"); err != nil {
+			return fmt.Errorf("digest part %d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+func (n *Notifier) send(ctx context.Context, text, parseMode string) error {
+	payload, err := json.Marshal(sendMessageRequest{ChatID: n.chatID, Text: text, ParseMode: parseMode})
 	if err != nil {
 		return fmt.Errorf("telegram: marshal: %w", err)
 	}
