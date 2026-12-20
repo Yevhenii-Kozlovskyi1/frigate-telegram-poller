@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // embed the IANA zone database: the distroless image ships none
 
 	"frigate-telegram-poller/internal/domain"
 )
@@ -18,12 +19,15 @@ import (
 const SubscriptionTelegram = "telegram"
 
 type Config struct {
+	// Location is the time zone used to display every date/time (logs and messages).
+	Location *time.Location
 	// Subscriptions lists the enabled event subscriptions. Empty = none.
 	Subscriptions []string
 	Digest        struct {
 		Enabled     bool
 		Interval    time.Duration // length of each reporting period
 		ClipBaseURL string        // scheme + host used to build clip links
+		BucketSize  time.Duration // events are aggregated into time ranges of this size
 		SkipEmpty   bool
 	}
 	Frigate struct {
@@ -88,6 +92,8 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 	r := &reader{lookup: lookup}
 	var c Config
 
+	c.Location = r.location()
+
 	c.Frigate.URL = r.str("FRIGATE_URL", "http://frigate:5000")
 	c.Frigate.VerifyTLS = r.boolean("FRIGATE_VERIFY_TLS", true)
 
@@ -106,6 +112,7 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 	c.Digest.Enabled = r.boolean("DIGEST_ENABLED", false)
 	c.Digest.Interval = r.seconds("DIGEST_INTERVAL_SECONDS", time.Hour)
 	c.Digest.ClipBaseURL = strings.TrimRight(r.str("DIGEST_CLIP_BASE_URL", c.Frigate.URL), "/")
+	c.Digest.BucketSize = r.seconds("DIGEST_BUCKET_SECONDS", 15*time.Minute)
 	c.Digest.SkipEmpty = r.boolean("DIGEST_SKIP_EMPTY", true)
 
 	c.Telegram.Token = r.str("TELEGRAM_TOKEN", "")
@@ -164,6 +171,9 @@ func (c Config) validate(r *reader) {
 		}
 		if u, err := url.Parse(c.Digest.ClipBaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			add("DIGEST_CLIP_BASE_URL %q must be an http(s) URL", c.Digest.ClipBaseURL)
+		}
+		if c.Digest.BucketSize <= 0 || c.Digest.BucketSize%time.Minute != 0 {
+			add("DIGEST_BUCKET_SECONDS must be a positive multiple of 60")
 		}
 		if c.DB.Retention > 0 && c.Digest.Interval > c.DB.Retention {
 			add("DB_RETENTION_HOURS must be longer than DIGEST_INTERVAL_SECONDS")
@@ -243,6 +253,21 @@ func (r *reader) seconds(name string, def time.Duration) time.Duration {
 		return def
 	}
 	return time.Duration(f * float64(time.Second))
+}
+
+// location resolves TIMEZONE (an IANA name such as "Europe/Berlin"), falling back
+// to the TZ variable and finally to the process' local zone (UTC in containers).
+func (r *reader) location() *time.Location {
+	name := r.str("TIMEZONE", r.str("TZ", ""))
+	if name == "" {
+		return time.Local
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		r.errs = append(r.errs, fmt.Errorf("TIMEZONE %q is not a valid IANA time zone (e.g. Europe/Berlin)", name))
+		return time.Local
+	}
+	return loc
 }
 
 func (r *reader) hours(name string, def time.Duration) time.Duration {

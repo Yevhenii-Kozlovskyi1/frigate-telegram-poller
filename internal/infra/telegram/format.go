@@ -8,11 +8,9 @@ import (
 	"frigate-telegram-poller/internal/domain"
 )
 
-// timeLayout renders e.g. 2026-12-18T05:46:17.220Z (UTC, millisecond precision).
-const timeLayout = "2006-01-02T15:04:05.000Z07:00"
-
 // FormatMessage renders an event as the plain-text Telegram message.
-func FormatMessage(ev domain.Event) string {
+// Times are shown in loc; the window shows the date once when it stays within one day.
+func FormatMessage(ev domain.Event, loc *time.Location) string {
 	id := orUnknown(ev.ID)
 	title := "Frigate Event: " + orUnknown(ev.Label)
 	if ev.SubLabel != "" {
@@ -32,7 +30,11 @@ func FormatMessage(ev domain.Event) string {
 	}
 	lines = append(lines, fmt.Sprintf("Clip: %t | Snapshot: %t", ev.HasClip, ev.HasSnapshot))
 	if !ev.StartTime.IsZero() || !ev.EndTime.IsZero() {
-		lines = append(lines, fmt.Sprintf("Window: %s -> %s", fmtTime(ev.StartTime), fmtTime(ev.EndTime)))
+		window := "Window: " + formatRange(ev.StartTime, ev.EndTime, loc, tlMillis)
+		if z := zoneName(firstNonZero(ev.StartTime, ev.EndTime), loc); z != "" {
+			window += " (" + z + ")"
+		}
+		lines = append(lines, window)
 	}
 	return strings.Join(lines, "\n")
 }
@@ -42,11 +44,4 @@ func orUnknown(s string) string {
 		return "unknown"
 	}
 	return s
-}
-
-func fmtTime(t time.Time) string {
-	if t.IsZero() {
-		return "n/a"
-	}
-	return t.UTC().Format(timeLayout)
 }

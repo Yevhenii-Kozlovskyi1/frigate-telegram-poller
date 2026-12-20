@@ -11,6 +11,9 @@ services:
       # Use Frigate's Compose service name and internal port.
       FRIGATE_URL: ${FRIGATE_URL:-http://frigate:5000}
       FRIGATE_VERIFY_TLS: ${FRIGATE_VERIFY_TLS:-true}
+      # Time zone for every date/time in logs and messages (IANA name, e.g. Europe/Berlin).
+      # Empty = UTC.
+      TIMEZONE: ${TIMEZONE:-}
       # Event subscriptions to enable (comma-separated). Empty = none: events are
       # only stored. Supported: telegram
       SUBSCRIPTIONS: ${SUBSCRIPTIONS:-}
@@ -39,6 +42,8 @@ services:
       # (label, sub label, score, window, clip URL). Disabled by default.
       DIGEST_ENABLED: ${DIGEST_ENABLED:-false}
       DIGEST_INTERVAL_SECONDS: ${DIGEST_INTERVAL_SECONDS:-3600}
+      # Events are aggregated into time ranges of this size (multiple of 60).
+      DIGEST_BUCKET_SECONDS: ${DIGEST_BUCKET_SECONDS:-900}
       # Scheme + host used to build clip links: <base>/api/events/<id>/clip.mp4
       # Defaults to FRIGATE_URL, which is usually an internal address.
       DIGEST_CLIP_BASE_URL: ${DIGEST_CLIP_BASE_URL:-}

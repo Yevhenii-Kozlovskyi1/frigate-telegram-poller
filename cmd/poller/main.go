@@ -65,7 +65,8 @@ func run() error {
 				Timeout:    cfg.HTTPTimeout,
 				MaxRetries: 3,
 				Backoff:    500 * time.Millisecond,
-			}))
+			}),
+			telegram.WithLocation(cfg.Location))
 	}
 
 	// Event subscriptions: only the ones enabled in configuration are created.
@@ -108,6 +109,8 @@ func run() error {
 			Interval:    cfg.Digest.Interval,
 			ClipBaseURL: cfg.Digest.ClipBaseURL,
 			SkipEmpty:   cfg.Digest.SkipEmpty,
+			BucketSize:  cfg.Digest.BucketSize,
+			Location:    cfg.Location,
 		}, log)
 		wg.Add(1)
 		go func() {
@@ -130,6 +133,8 @@ func run() error {
 		"throttle_per_label", cfg.Throttle.PerLabel,
 		"digest_enabled", cfg.Digest.Enabled,
 		"digest_interval", cfg.Digest.Interval,
+		"digest_bucket", cfg.Digest.BucketSize,
+		"timezone", cfg.Location.String(),
 		"verify_tls", cfg.Frigate.VerifyTLS,
 	)
 	if len(subs) == 0 && !cfg.Digest.Enabled {
@@ -143,7 +148,17 @@ func run() error {
 }
 
 func newLogger(cfg config.Config) *slog.Logger {
-	opts := &slog.HandlerOptions{Level: cfg.Log.Level}
+	loc := cfg.Location
+	opts := &slog.HandlerOptions{
+		Level: cfg.Log.Level,
+		// Show every timestamp (the log time and time-valued fields) in the configured zone.
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Value.Kind() == slog.KindTime {
+				a.Value = slog.TimeValue(a.Value.Time().In(loc))
+			}
+			return a
+		},
+	}
 	var h slog.Handler = slog.NewTextHandler(os.Stdout, opts)
 	if cfg.Log.Format == "json" {
 		h = slog.NewJSONHandler(os.Stdout, opts)

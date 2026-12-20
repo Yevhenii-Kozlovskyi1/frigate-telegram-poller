@@ -161,3 +161,50 @@ func TestLoadFrom_ThrottleDefaultsOffAndValidates(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadFrom_Timezone(t *testing.T) {
+	cfg, err := LoadFrom(lookupFrom(map[string]string{}))
+	if err != nil || cfg.Location == nil {
+		t.Fatalf("default location: %v %v", cfg.Location, err)
+	}
+
+	cfg, err = LoadFrom(lookupFrom(map[string]string{"TIMEZONE": "Europe/Berlin"}))
+	if err != nil || cfg.Location.String() != "Europe/Berlin" {
+		t.Fatalf("TIMEZONE: %v %v", cfg.Location, err)
+	}
+
+	cfg, err = LoadFrom(lookupFrom(map[string]string{"TZ": "Asia/Kolkata"}))
+	if err != nil || cfg.Location.String() != "Asia/Kolkata" {
+		t.Fatalf("TZ fallback: %v %v", cfg.Location, err)
+	}
+
+	cfg, _ = LoadFrom(lookupFrom(map[string]string{"TIMEZONE": "Europe/Berlin", "TZ": "Asia/Kolkata"}))
+	if cfg.Location.String() != "Europe/Berlin" {
+		t.Fatalf("TIMEZONE must win over TZ: %v", cfg.Location)
+	}
+
+	if _, err := LoadFrom(lookupFrom(map[string]string{"TIMEZONE": "Mars/Olympus"})); err == nil {
+		t.Fatal("invalid zone must be rejected")
+	}
+}
+
+func TestLoadFrom_DigestBucket(t *testing.T) {
+	base := map[string]string{"DIGEST_ENABLED": "true", "TELEGRAM_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"}
+
+	cfg, err := LoadFrom(lookupFrom(base))
+	if err != nil || cfg.Digest.BucketSize != 15*time.Minute {
+		t.Fatalf("default bucket = %v, %v", cfg.Digest.BucketSize, err)
+	}
+
+	base["DIGEST_BUCKET_SECONDS"] = "1800"
+	if cfg, err = LoadFrom(lookupFrom(base)); err != nil || cfg.Digest.BucketSize != 30*time.Minute {
+		t.Fatalf("bucket = %v, %v", cfg.Digest.BucketSize, err)
+	}
+
+	for _, bad := range []string{"0", "-60", "90"} {
+		base["DIGEST_BUCKET_SECONDS"] = bad
+		if _, err := LoadFrom(lookupFrom(base)); err == nil {
+			t.Fatalf("DIGEST_BUCKET_SECONDS=%s must be rejected", bad)
+		}
+	}
+}

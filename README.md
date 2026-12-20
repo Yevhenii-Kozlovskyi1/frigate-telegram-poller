@@ -61,23 +61,41 @@ in the `switch` in `main.go`.
 
 ## Digest job
 
-Every `DIGEST_INTERVAL_SECONDS` (default 3600) it publishes one table with the events stored
-during that period:
+Every `DIGEST_INTERVAL_SECONDS` (default 3600) it publishes one compact message with the events
+stored during that period, **aggregated by time range** (`DIGEST_BUCKET_SECONDS`, default 900)
+and then by label / sub label:
 
 ```
-Label  | Sub label | Score | Window                                          | Clip
--------+-----------+-------+-------------------------------------------------+------------------------------------------
-person | bob       | 0.87  | 2026-12-18T05:46:17.220Z -> 2026-12-18T05:46:25.000Z | https://frigate.example.com/api/events/<id>/clip.mp4
+Frigate digest · 14 events
+2026-12-18 06:00 → 07:00 (CET)
+
+06:00–06:15 · 5
+person (bob) ×3 · top 0.92 · clip
+person · 0.71 · clip
+car · 0.88 · clip
+
+06:30–06:45 · 9
+person ×9 · top 0.97 · clip
 ```
 
-* Clip links are `<DIGEST_CLIP_BASE_URL>/api/events/<id>/clip.mp4` (only for events with a clip).
-  Set `DIGEST_CLIP_BASE_URL` to the scheme + host people can reach; it defaults to `FRIGATE_URL`.
-* The table is sent as monospaced text, so links are copyable but not tappable in Telegram.
+* `clip` is a tappable link to the best-scored event's clip of that group, built as
+  `<DIGEST_CLIP_BASE_URL>/api/events/<id>/clip.mp4`. Set `DIGEST_CLIP_BASE_URL` to the scheme + host
+  people can reach; it defaults to `FRIGATE_URL`. Link previews are disabled.
+* Time ranges are aligned to the local clock; ranges without events are omitted.
+* The date is written once: in the header, and again only when a range falls on another day.
 * Long digests are split into several messages ("part 1/3").
 * Periods are tracked in the database: a restart neither loses nor repeats a period. The first
   ever start begins the first period at that moment. A failed publish is retried.
 * `DIGEST_SKIP_EMPTY=true` (default) sends nothing for an empty period.
 * It only reads the event store, so it can later be moved to its own process.
+
+## Time zone
+
+Every date/time the app shows (Telegram messages and log lines) uses `TIMEZONE`, an IANA name such
+as `Europe/Berlin` (falls back to `TZ`, then UTC). The zone database is embedded in the binary,
+so it works in the distroless image. Stored data is unaffected. In single-event messages the
+window shows the date once when it stays within one day:
+`Window: 2026-12-18 07:46:17.220 → 07:46:25.000 (CET)`.
 
 ## Database
 
@@ -94,6 +112,7 @@ SQLite at `DB_PATH` (WAL), schema versioned with `PRAGMA user_version` (`migrati
 | `SUBSCRIPTIONS` | empty | enabled subscriptions; empty = none |
 | `TELEGRAM_TOKEN` / `TELEGRAM_CHAT_ID` | empty | required if telegram subscription or digest is enabled |
 | `TELEGRAM_API_URL` | `https://api.telegram.org` | for a local Bot API server |
+| `TIMEZONE` | empty (UTC) | IANA zone for all displayed times, e.g. `Europe/Berlin` |
 | `FRIGATE_URL` | `http://frigate:5000` | |
 | `FRIGATE_VERIFY_TLS` | `true` | `false` for self-signed certs |
 | `POLL_INTERVAL` | `10` | seconds |
@@ -104,7 +123,8 @@ SQLite at `DB_PATH` (WAL), schema versioned with `PRAGMA user_version` (`migrati
 | `ALLOWED_LABELS` / `ALLOWED_CAMERAS` | `person,car` / empty | which events are stored; empty = all |
 | `THROTTLE_SECONDS` / `THROTTLE_BY` / `THROTTLE_PER_LABEL` | `0` / `label,sub_label` / empty | telegram subscription |
 | `DIGEST_ENABLED` | `false` | |
-| `DIGEST_INTERVAL_SECONDS` | `3600` | |
+| `DIGEST_INTERVAL_SECONDS` | `3600` | length of each reporting period |
+| `DIGEST_BUCKET_SECONDS` | `900` | time-range size inside a digest; multiple of 60 |
 | `DIGEST_CLIP_BASE_URL` | `FRIGATE_URL` | scheme + host for clip links |
 | `DIGEST_SKIP_EMPTY` | `true` | |
 | `DB_PATH` / `DB_RETENTION_HOURS` | `/data/poller.db` / `720` | retention must exceed throttle gaps and digest interval |
@@ -112,6 +132,9 @@ SQLite at `DB_PATH` (WAL), schema versioned with `PRAGMA user_version` (`migrati
 | `LOG_LEVEL` / `LOG_FORMAT` | `INFO` / `text` | `text` or `json` |
 
 ## Upgrading from the previous version
+
+* Times in messages and logs are now in `TIMEZONE` (previously UTC with a `Z` suffix), and the
+  digest is an aggregated, tappable list instead of a table. Set `TIMEZONE` to see local time.
 
 * Notifications are now off unless `SUBSCRIPTIONS=telegram`; the Telegram credentials are no
   longer mandatory.

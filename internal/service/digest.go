@@ -23,6 +23,8 @@ type DigestOptions struct {
 	Interval    time.Duration // length of each reporting period
 	ClipBaseURL string        // e.g. https://frigate.example.com
 	SkipEmpty   bool          // do not publish a digest for a period without events
+	BucketSize  time.Duration // events are aggregated into time ranges of this size (default 15m)
+	Location    *time.Location // buckets are aligned to this zone's clock (default UTC)
 }
 
 // DigestJob periodically publishes a summary of the events stored since the
@@ -47,6 +49,12 @@ func NewDigestJob(
 	opts DigestOptions,
 	log *slog.Logger,
 ) *DigestJob {
+	if opts.BucketSize <= 0 {
+		opts.BucketSize = 15 * time.Minute
+	}
+	if opts.Location == nil {
+		opts.Location = time.UTC
+	}
 	return &DigestJob{events: events, state: state, publisher: publisher, opts: opts, log: log, now: time.Now}
 }
 
@@ -107,7 +115,7 @@ func (j *DigestJob) RunOnce(ctx context.Context) error {
 		return nil
 	}
 
-	d := domain.Digest{From: from, To: to, Rows: j.rows(stored)}
+	d := buildDigest(from, to, stored, j.clipURL, j.opts.BucketSize, j.opts.Location)
 	if err := j.publisher.PublishDigest(ctx, d); err != nil {
 		return fmt.Errorf("publish digest: %w", err)
 	}
@@ -125,21 +133,6 @@ func (j *DigestJob) persist(ctx context.Context, t time.Time) {
 	if err := j.state.SetLastRun(ctx, digestJobName, t); err != nil {
 		j.log.Error("could not persist digest state", "error", err)
 	}
-}
-
-func (j *DigestJob) rows(events []domain.Event) []domain.DigestRow {
-	rows := make([]domain.DigestRow, 0, len(events))
-	for _, ev := range events {
-		rows = append(rows, domain.DigestRow{
-			Label:    ev.Label,
-			SubLabel: ev.SubLabel,
-			Score:    ev.Score,
-			ClipURL:  j.clipURL(ev),
-			Start:    ev.StartTime,
-			End:      ev.EndTime,
-		})
-	}
-	return rows
 }
 
 func (j *DigestJob) clipURL(ev domain.Event) string {

@@ -22,10 +22,13 @@ func sampleEvent() domain.Event {
 }
 
 func TestFormatMessage(t *testing.T) {
-	msg := FormatMessage(sampleEvent())
+	cet := time.FixedZone("CET", 3600)
+	msg := FormatMessage(sampleEvent(), cet)
 	for _, want := range []string{
 		"Frigate Event: person (bob)", "Camera: front", "Event ID: abc",
-		"Score: 0.88", "Clip: true | Snapshot: false", "Window: 2023-11-14T22:13:20.220Z -> 2023-11-14T22:13:30.000Z",
+		"Score: 0.88", "Clip: true | Snapshot: false",
+		// 22:13:20.220Z is 23:13:20.220 in CET; the date appears once for a same-day window.
+		"Window: 2023-11-14 23:13:20.220 → 23:13:30.000 (CET)",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message missing %q:\n%s", want, msg)

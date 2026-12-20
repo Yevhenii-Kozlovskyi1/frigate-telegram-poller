@@ -95,21 +95,29 @@ type JobStateStore interface {
 
 // ---- digest ----
 
-// DigestRow is one line of the digest table.
-type DigestRow struct {
+// DigestGroup aggregates the events of one label/sub_label within a time bucket.
+type DigestGroup struct {
 	Label    string
 	SubLabel string
-	Score    *float64
-	ClipURL  string // empty if the event has no clip
-	Start    time.Time
-	End      time.Time
+	Count    int
+	TopScore *float64 // highest score in the group, if any event had one
+	ClipURL  string   // clip of the best-scored event that has one; empty if none
 }
 
-// Digest summarises the events stored during [From, To).
+// DigestBucket is one time range of the digest (e.g. 06:00-06:15).
+type DigestBucket struct {
+	From   time.Time
+	To     time.Time
+	Count  int
+	Groups []DigestGroup // most frequent first
+}
+
+// Digest summarises the events stored during [From, To), aggregated by time range.
 type Digest struct {
-	From time.Time
-	To   time.Time
-	Rows []DigestRow
+	From    time.Time
+	To      time.Time
+	Count   int
+	Buckets []DigestBucket // chronological; empty buckets are omitted
 }
 
 // DigestPublisher publishes a digest somewhere (e.g. Telegram).

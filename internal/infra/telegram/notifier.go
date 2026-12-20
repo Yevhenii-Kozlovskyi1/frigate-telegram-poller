@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"frigate-telegram-poller/internal/domain"
 )
@@ -21,15 +22,33 @@ type Notifier struct {
 	token  string
 	chatID string
 	http   *http.Client
+	loc    *time.Location // zone used to display times
 }
 
-func New(apiURL, token, chatID string, httpClient *http.Client) *Notifier {
-	return &Notifier{
+// Option customises a Notifier.
+type Option func(*Notifier)
+
+// WithLocation sets the time zone used for all times in messages (default: local).
+func WithLocation(loc *time.Location) Option {
+	return func(n *Notifier) {
+		if loc != nil {
+			n.loc = loc
+		}
+	}
+}
+
+func New(apiURL, token, chatID string, httpClient *http.Client, opts ...Option) *Notifier {
+	n := &Notifier{
 		apiURL: strings.TrimRight(apiURL, "/"),
 		token:  token,
 		chatID: chatID,
 		http:   httpClient,
+		loc:    time.Local,
 	}
+	for _, o := range opts {
+		o(n)
+	}
+	return n
 }
 
 var (
@@ -38,9 +57,14 @@ var (
 )
 
 type sendMessageRequest struct {
-	ChatID    string `json:"chat_id"`
-	Text      string `json:"text"`
-	ParseMode string `json:"parse_mode,omitempty"`
+	ChatID             string              `json:"chat_id"`
+	Text               string              `json:"text"`
+	ParseMode          string              `json:"parse_mode,omitempty"`
+	LinkPreviewOptions *linkPreviewOptions `json:"link_preview_options,omitempty"`
+}
+
+type linkPreviewOptions struct {
+	IsDisabled bool `json:"is_disabled"`
 }
 
 type apiResponse struct {
@@ -51,23 +75,27 @@ type apiResponse struct {
 
 // Notify sends a single event as plain text.
 func (n *Notifier) Notify(ctx context.Context, ev domain.Event) error {
-	return n.send(ctx, FormatMessage(ev), "")
+	return n.send(ctx, FormatMessage(ev, n.loc), "", false)
 }
 
-// PublishDigest sends the digest table, split into several messages if it is
-// too long for one. If a later part fails the whole digest is retried by the
+// PublishDigest sends the digest as HTML (with tappable clip links and no link
+// previews), split into several messages if it is too long for one. If a later part fails the whole digest is retried by the
 // caller, so an earlier part can appear twice.
 func (n *Notifier) PublishDigest(ctx context.Context, d domain.Digest) error {
-	for i, msg := range FormatDigest(d) {
-		if err := n.send(ctx, msg, "HTML"); err != nil {
+	for i, msg := range FormatDigest(d, n.loc) {
+		if err := n.send(ctx, msg, "HTML", true); err != nil {
 			return fmt.Errorf("digest part %d: %w", i+1, err)
 		}
 	}
 	return nil
 }
 
-func (n *Notifier) send(ctx context.Context, text, parseMode string) error {
-	payload, err := json.Marshal(sendMessageRequest{ChatID: n.chatID, Text: text, ParseMode: parseMode})
+func (n *Notifier) send(ctx context.Context, text, parseMode string, noPreview bool) error {
+	body := sendMessageRequest{ChatID: n.chatID, Text: text, ParseMode: parseMode}
+	if noPreview {
+		body.LinkPreviewOptions = &linkPreviewOptions{IsDisabled: true}
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("telegram: marshal: %w", err)
 	}
@@ -85,14 +113,14 @@ func (n *Notifier) send(ctx context.Context, text, parseMode string) error {
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var ar apiResponse
-	_ = json.Unmarshal(body, &ar)
+	_ = json.Unmarshal(respBody, &ar)
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 || !ar.OK {
 		desc := ar.Description
 		if desc == "" {
-			desc = strings.TrimSpace(string(truncate(body, 300)))
+			desc = strings.TrimSpace(string(truncate(respBody, 300)))
 		}
 		return fmt.Errorf("telegram: API error (http %d, code %d): %s", resp.StatusCode, ar.ErrorCode, desc)
 	}

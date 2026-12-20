@@ -42,7 +42,8 @@ func (f *fakePublisher) PublishDigest(_ context.Context, d domain.Digest) error 
 func newDigestJob(events domain.EventStore, pub *fakePublisher, skipEmpty bool) (*DigestJob, *memJobs) {
 	jobs := &memJobs{m: map[string]time.Time{}}
 	j := NewDigestJob(events, jobs, pub,
-		DigestOptions{Interval: time.Hour, ClipBaseURL: "https://frigate.example.com/", SkipEmpty: skipEmpty},
+		DigestOptions{Interval: time.Hour, ClipBaseURL: "https://frigate.example.com/", SkipEmpty: skipEmpty,
+			BucketSize: 15 * time.Minute, Location: time.UTC},
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	j.now = func() time.Time { return testNow }
 	return j, jobs
@@ -73,18 +74,20 @@ func TestDigestJob_PublishesTableForThePeriod(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(pub.got) != 1 || len(pub.got[0].Rows) != 2 {
+	if len(pub.got) != 1 || pub.got[0].Count != 2 || len(pub.got[0].Buckets) != 2 {
 		t.Fatalf("digests = %+v", pub.got)
 	}
-	r := pub.got[0].Rows
-	if r[0].Label != "person" || r[0].SubLabel != "bob" || r[0].Score == nil || *r[0].Score != 0.87 {
-		t.Fatalf("row 0 = %+v", r[0])
+	// testNow is 22:13:20Z: e1 (+10m) is in the 22:15 bucket, e2 (+20m) in the 22:30 bucket.
+	first, second := pub.got[0].Buckets[0], pub.got[0].Buckets[1]
+	g := first.Groups[0]
+	if g.Label != "person" || g.SubLabel != "bob" || g.TopScore == nil || *g.TopScore != 0.87 {
+		t.Fatalf("first group = %+v", g)
 	}
-	if want := "https://frigate.example.com/api/events/e1/clip.mp4"; r[0].ClipURL != want {
-		t.Fatalf("clip url = %q, want %q", r[0].ClipURL, want)
+	if want := "https://frigate.example.com/api/events/e1/clip.mp4"; g.ClipURL != want {
+		t.Fatalf("clip url = %q, want %q", g.ClipURL, want)
 	}
-	if r[1].ClipURL != "" {
-		t.Fatalf("event without clip must have no URL: %q", r[1].ClipURL)
+	if second.Groups[0].ClipURL != "" {
+		t.Fatalf("event without clip must have no URL: %q", second.Groups[0].ClipURL)
 	}
 	if want := testNow.Add(time.Hour); !jobs.m[digestJobName].Equal(want) {
 		t.Fatalf("window end persisted = %v, want %v", jobs.m[digestJobName], want)
@@ -129,7 +132,7 @@ func TestDigestJob_PublishFailureKeepsWindowOpen(t *testing.T) {
 
 	pub.fail = false // retry later: the same events plus the longer window
 	j.now = func() time.Time { return testNow.Add(time.Hour + time.Minute) }
-	if err := j.RunOnce(ctx); err != nil || len(pub.got) != 1 || len(pub.got[0].Rows) != 1 {
+	if err := j.RunOnce(ctx); err != nil || len(pub.got) != 1 || pub.got[0].Count != 1 {
 		t.Fatalf("retry: %+v %v", pub.got, err)
 	}
 }
