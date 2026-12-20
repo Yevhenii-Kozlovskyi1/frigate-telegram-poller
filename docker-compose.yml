@@ -44,7 +44,8 @@ services:
       DIGEST_INTERVAL_SECONDS: ${DIGEST_INTERVAL_SECONDS:-3600}
       # Events are aggregated into time ranges of this size (multiple of 60).
       DIGEST_BUCKET_SECONDS: ${DIGEST_BUCKET_SECONDS:-900}
-      # Scheme + host used to build clip links: <base>/api/events/<id>/clip.mp4
+      # Scheme + host[:port] used to build clip links (HLS playback):
+      #   <base>/vod/event/<id>/master.m3u8      e.g. https://192.168.1.129:8971
       # Defaults to FRIGATE_URL, which is usually an internal address.
       DIGEST_CLIP_BASE_URL: ${DIGEST_CLIP_BASE_URL:-}
       DIGEST_SKIP_EMPTY: ${DIGEST_SKIP_EMPTY:-true}

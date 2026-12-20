@@ -83,7 +83,7 @@ func TestDigestJob_PublishesTableForThePeriod(t *testing.T) {
 	if g.Label != "person" || g.SubLabel != "bob" || g.TopScore == nil || *g.TopScore != 0.87 {
 		t.Fatalf("first group = %+v", g)
 	}
-	if want := "https://frigate.example.com/api/events/e1/clip.mp4"; g.ClipURL != want {
+	if want := "https://frigate.example.com/vod/event/e1/master.m3u8"; g.ClipURL != want {
 		t.Fatalf("clip url = %q, want %q", g.ClipURL, want)
 	}
 	if second.Groups[0].ClipURL != "" {

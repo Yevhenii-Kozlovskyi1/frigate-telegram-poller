@@ -79,8 +79,9 @@ person ×9 · top 0.97 · clip
 ```
 
 * `clip` is a tappable link to the best-scored event's clip of that group, built as
-  `<DIGEST_CLIP_BASE_URL>/api/events/<id>/clip.mp4`. Set `DIGEST_CLIP_BASE_URL` to the scheme + host
-  people can reach; it defaults to `FRIGATE_URL`. Link previews are disabled.
+  `<DIGEST_CLIP_BASE_URL>/vod/event/<id>/master.m3u8` (HLS playback; plays natively in Safari).
+  Set `DIGEST_CLIP_BASE_URL` to the scheme + host[:port] people can reach, e.g.
+  `https://192.168.1.129:8971`; it defaults to `FRIGATE_URL`. Link previews are disabled.
 * Time ranges are aligned to the local clock; ranges without events are omitted.
 * The date is written once: in the header, and again only when a range falls on another day.
 * Long digests are split into several messages ("part 1/3").
@@ -125,7 +126,7 @@ SQLite at `DB_PATH` (WAL), schema versioned with `PRAGMA user_version` (`migrati
 | `DIGEST_ENABLED` | `false` | |
 | `DIGEST_INTERVAL_SECONDS` | `3600` | length of each reporting period |
 | `DIGEST_BUCKET_SECONDS` | `900` | time-range size inside a digest; multiple of 60 |
-| `DIGEST_CLIP_BASE_URL` | `FRIGATE_URL` | scheme + host for clip links |
+| `DIGEST_CLIP_BASE_URL` | `FRIGATE_URL` | scheme + host[:port] for clip links (`/vod/event/<id>/master.m3u8`) |
 | `DIGEST_SKIP_EMPTY` | `true` | |
 | `DB_PATH` / `DB_RETENTION_HOURS` | `/data/poller.db` / `720` | retention must exceed throttle gaps and digest interval |
 | `HTTP_TIMEOUT_SECONDS` | `15` | |

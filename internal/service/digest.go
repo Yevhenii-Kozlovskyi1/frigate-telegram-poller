@@ -21,7 +21,7 @@ const (
 
 type DigestOptions struct {
 	Interval    time.Duration // length of each reporting period
-	ClipBaseURL string        // e.g. https://frigate.example.com
+	ClipBaseURL string        // scheme + host[:port], e.g. https://192.168.1.129:8971
 	SkipEmpty   bool          // do not publish a digest for a period without events
 	BucketSize  time.Duration // events are aggregated into time ranges of this size (default 15m)
 	Location    *time.Location // buckets are aligned to this zone's clock (default UTC)
@@ -139,7 +139,8 @@ func (j *DigestJob) clipURL(ev domain.Event) string {
 	if !ev.HasClip || j.opts.ClipBaseURL == "" {
 		return ""
 	}
-	return strings.TrimRight(j.opts.ClipBaseURL, "/") + "/api/events/" + url.PathEscape(ev.ID) + "/clip.mp4"
+	// HLS playback (works in Safari and where MP4 playback is problematic).
+	return strings.TrimRight(j.opts.ClipBaseURL, "/") + "/vod/event/" + url.PathEscape(ev.ID) + "/master.m3u8"
 }
 
 // sleep waits for d or until ctx is cancelled; it returns false if cancelled.
